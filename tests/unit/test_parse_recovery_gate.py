@@ -82,11 +82,17 @@ async def test_reaper_locks_scope_before_update_preserves_audit():
 
 async def test_recovery_discovery_bounded_no_task_row_locks():
     repo, session = environment()
-    await repo.list_recovery_tenants(limit=17)
+    cursor = uuid4()
+    await repo.list_recovery_tenants(limit=17, after_equestrian_id=cursor)
     statement = sql(session.execute.call_args.args[0])
     assert "LIMIT 17" in statement and "FOR UPDATE" not in statement
+    assert f"equestrian_id > '{cursor}'" in statement
+    assert "ORDER BY metrica_parse_tasks.equestrian_id" in statement
+    assert "OFFSET" not in statement
     assert "locked_until <= clock_timestamp()" in statement
     with pytest.raises(ValueError):
         await repo.list_recovery_tenants(limit=0)
+    with pytest.raises(ValueError):
+        await repo.list_recovery_tenants(limit=1001)
     with pytest.raises(ValueError):
         await repo.reap_expired_leases(lifecycle=BindingLifecycle(0, 0, 0, None, None))

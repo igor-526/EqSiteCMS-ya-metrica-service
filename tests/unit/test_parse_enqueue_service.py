@@ -445,3 +445,43 @@ async def test_ut_d06_replay_commit_failure_never_dispatches(env):
     with pytest.raises(RuntimeError, match="commit failed"):
         await env.service.replay_intent(PendingParseIntent(uuid4(), env.eq, "auto"))
     env.dispatcher.dispatch_account.assert_not_awaited()
+
+
+async def test_dc03_dc04_enqueue_correlation_logs_safe_and_exclude_account_id(env, caplog):
+    job_id = uuid4()
+    env.dispatcher.dispatch_account.side_effect = RuntimeError(
+        f"redis://user:TOKEN_SECRET@eqsitecms-redis:6379/5 account={env.account} https://peer.internal/x"
+    )
+    with caplog.at_level(logging.INFO):
+        result = await env.service.enqueue(data=ParseEnqueueInDto(equestrian_id=env.eq), job_id=job_id)
+    assert result is not None
+    assert "outcome=enqueued" in caplog.text
+    assert "outcome=waiting" in caplog.text
+    assert f"job_id={job_id}" in caplog.text
+    assert f"run_id={result.run_id}" in caplog.text
+    for task in result.tasks:
+        assert str(task.id) in caplog.text
+    for forbidden in (str(env.account), "TOKEN_SECRET", "https://peer.internal/x", "123", "Traceback"):
+        assert forbidden not in caplog.text
+
+
+async def test_dc03_waiting_and_skipped_intent_logs_after_commit(env, caplog):
+    job_wait = uuid4()
+    env.intents.prepare_admission.side_effect = None
+    env.intents.prepare_admission.return_value = IntentAdmission.DEFERRED
+    with caplog.at_level(logging.INFO):
+        assert await env.service.enqueue(data=ParseEnqueueInDto(equestrian_id=env.eq), job_id=job_wait) is None
+    assert "outcome=waiting" in caplog.text
+    assert "decision=deferred" in caplog.text
+    assert f"job_id={job_wait}" in caplog.text
+    assert str(env.account) not in caplog.text
+
+    caplog.clear()
+    job_cancel = uuid4()
+    env.intents.prepare_admission.return_value = IntentAdmission.CANCELLED
+    with caplog.at_level(logging.INFO):
+        assert await env.service.enqueue(data=ParseEnqueueInDto(equestrian_id=env.eq), job_id=job_cancel) is None
+    assert "outcome=skipped" in caplog.text
+    assert "decision=cancelled" in caplog.text
+    assert f"job_id={job_cancel}" in caplog.text
+    assert str(env.account) not in caplog.text

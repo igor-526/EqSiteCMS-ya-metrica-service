@@ -10,7 +10,7 @@ from nats.js.errors import BadRequestError
 from clients.nats.client import NatsJetstreamClient
 from clients.nats.consumers.maintenance import MaintenanceConsumer
 from clients.nats.maintenance_result_publisher import MaintenanceResultPublisher
-from containers.application import create_parse_services
+from containers.application import create_parse_services, service_graph_scope
 from utils.database import worker_session
 
 logger = logging.getLogger(__name__)
@@ -19,9 +19,9 @@ logger = logging.getLogger(__name__)
 async def relay_results(publisher: MaintenanceResultPublisher, *, interval: int) -> None:
     while True:
         async with worker_session() as session:
-            graph = create_parse_services(session)
-            graph.maintenance_result_publisher.override(publisher)
-            await graph.maintenance_result_relay().relay_once(owner=uuid4())
+            with service_graph_scope(create_parse_services(session)) as graph:
+                graph.maintenance_result_publisher.override(publisher)
+                await graph.maintenance_result_relay().relay_once(owner=uuid4())
         await asyncio.sleep(interval)
 
 

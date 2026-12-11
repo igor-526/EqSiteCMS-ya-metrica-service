@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Mapping
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -10,7 +11,7 @@ from core.exceptions.parse import (
     ParseRangeError,
 )
 from core.schemas.messaging.parse_command import PARSE_RUN_SUBJECT, ExplicitWindow, ParseCommand
-from core.schemas.parse import ParseEnqueueInDto
+from core.schemas.parse import ParseEnqueueInDto, ParseEnqueueOutDto
 from core.services.parse_enqueue_service import ParseEnqueueService
 
 logger = logging.getLogger(__name__)
@@ -52,8 +53,10 @@ class ParseRunHandler:
             data.date_to = command.window.date_to
         outcome = "enqueued"
         level = logging.INFO
+        run_id: UUID | None = None
+        task_ids: str | None = None
         try:
-            await self._service.enqueue(data=data, job_id=command.job_id)
+            result = await self._service.enqueue(data=data, job_id=command.job_id)
         except ParseJobAlreadyExistsError:
             outcome = "duplicate"
         except ParseAlreadyActiveError:
@@ -65,15 +68,23 @@ class ParseRunHandler:
         except Exception:
             # No exception text, traceback, payload, headers, or peer/account data.
             logger.warning(
-                "Parse command retry: job_id=%s equestrian_id=%s",
+                "Parse command retry: outcome=retry job_id=%s equestrian_id=%s",
                 command.job_id,
                 command.equestrian_id,
             )
             raise
+        else:
+            if result is None:
+                outcome = "waiting"
+            elif isinstance(result, ParseEnqueueOutDto):
+                run_id = result.run_id
+                task_ids = ",".join(str(task.id) for task in result.tasks)
         logger.log(
             level,
-            "Parse command ack: outcome=%s job_id=%s equestrian_id=%s",
+            "Parse command ack: outcome=%s job_id=%s run_id=%s task_ids=%s equestrian_id=%s",
             outcome,
             command.job_id,
+            run_id,
+            task_ids,
             command.equestrian_id,
         )

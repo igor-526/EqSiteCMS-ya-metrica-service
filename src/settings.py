@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     ya_metrica_stat_timeout_seconds: int = Field(default=120, alias="YA_METRICA_STAT_TIMEOUT_SECONDS", gt=0)
     seo_resolve_batch_size: int = Field(default=1000, alias="SEO_RESOLVE_BATCH_SIZE", ge=1, le=1000)
     parse_dispatch_interval_seconds: int = Field(default=30, alias="PARSE_DISPATCH_INTERVAL_SECONDS", gt=0)
+    parse_dispatch_limit: int = Field(default=100, alias="PARSE_DISPATCH_LIMIT", ge=1, le=1000)
     task_max_attempts: int = Field(default=3, alias="TASK_MAX_ATTEMPTS", gt=0)
     task_retry_base_seconds: int = Field(default=60, alias="TASK_RETRY_BASE_SECONDS", gt=0)
     task_lease_seconds: int = Field(default=600, alias="TASK_LEASE_SECONDS", gt=0)
@@ -39,6 +40,8 @@ class Settings(BaseSettings):
     maintenance_dispatch_limit: int = Field(default=100, alias="MAINTENANCE_DISPATCH_LIMIT", ge=1, le=1000)
     maintenance_relay_interval_seconds: int = Field(default=1, alias="MAINTENANCE_RELAY_INTERVAL_SECONDS", gt=0)
     maintenance_lease_seconds: int = Field(default=60, alias="MAINTENANCE_LEASE_SECONDS", gt=0)
+    runtime_progress_ttl_seconds: int = Field(default=600, alias="RUNTIME_PROGRESS_TTL_SECONDS", ge=30, le=86400)
+    runtime_worker_stall_seconds: int = Field(default=120, alias="RUNTIME_WORKER_STALL_SECONDS", ge=10, le=3600)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -48,6 +51,8 @@ class Settings(BaseSettings):
             raise ValueError("SENTRY_DSN is required when SENTRY_ENABLED=true")
         if self.encryption_service_key == "":
             raise ValueError("ENCRYPTION_SERVICE_KEY is required")
+        if self.runtime_progress_ttl_seconds <= self.runtime_worker_stall_seconds:
+            raise ValueError("RUNTIME_PROGRESS_TTL_SECONDS must be greater than RUNTIME_WORKER_STALL_SECONDS")
         return self
 
     @cached_property
@@ -65,6 +70,27 @@ class CelerySettings(BaseSettings):
     celery_app_broker: str = Field(default="redis://eqsitecms-redis:6379/5", alias="CELERY_APP_BROKER", repr=False)
     celery_app_backend: str = Field(default="redis://eqsitecms-redis:6379/6", alias="CELERY_APP_BACKEND", repr=False)
     redis_password: SecretStr = Field(default=SecretStr(""), alias="REDIS_PASSWORD", repr=False)
+    broker_socket_timeout_seconds: float = Field(default=5, alias="CELERY_BROKER_SOCKET_TIMEOUT_SECONDS", gt=0, le=30)
+    broker_connect_timeout_seconds: float = Field(
+        default=5, alias="CELERY_BROKER_CONNECT_TIMEOUT_SECONDS", gt=0, le=30
+    )
+    broker_health_check_interval_seconds: int = Field(
+        default=10, alias="CELERY_BROKER_HEALTH_CHECK_INTERVAL_SECONDS", gt=0
+    )
+    broker_socket_keepalive: bool = Field(default=True, alias="CELERY_BROKER_SOCKET_KEEPALIVE")
+    broker_retry_on_timeout: bool = Field(default=True, alias="CELERY_BROKER_RETRY_ON_TIMEOUT")
+    backend_socket_timeout_seconds: float = Field(
+        default=5, alias="CELERY_BACKEND_SOCKET_TIMEOUT_SECONDS", gt=0, le=30
+    )
+    backend_connect_timeout_seconds: float = Field(
+        default=5, alias="CELERY_BACKEND_CONNECT_TIMEOUT_SECONDS", gt=0, le=30
+    )
+    backend_health_check_interval_seconds: int = Field(
+        default=10, alias="CELERY_BACKEND_HEALTH_CHECK_INTERVAL_SECONDS", gt=0
+    )
+    backend_socket_keepalive: bool = Field(default=True, alias="CELERY_BACKEND_SOCKET_KEEPALIVE")
+    backend_retry_on_timeout: bool = Field(default=True, alias="CELERY_BACKEND_RETRY_ON_TIMEOUT")
+    backend_max_retries: int = Field(default=3, alias="CELERY_BACKEND_MAX_RETRIES", ge=0, le=10)
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True, populate_by_name=True

@@ -94,6 +94,11 @@ def test_explicit_values_override_environment_and_ignore_extra(monkeypatch):
         ("SEO_RESOLVE_BATCH_SIZE", 1001),
         ("YA_METRICA_STAT_TIMEOUT_SECONDS", 0),
         ("PARSE_DISPATCH_INTERVAL_SECONDS", 0),
+        ("PARSE_DISPATCH_LIMIT", 0),
+        ("PARSE_DISPATCH_LIMIT", -1),
+        ("PARSE_DISPATCH_LIMIT", 1001),
+        ("MAINTENANCE_DISPATCH_LIMIT", 0),
+        ("MAINTENANCE_DISPATCH_LIMIT", 1001),
         ("TASK_MAX_ATTEMPTS", 0),
         ("TASK_RETRY_BASE_SECONDS", -1),
         ("TASK_LEASE_SECONDS", 0),
@@ -121,7 +126,21 @@ def test_ut_ms_15_boundaries(offset, limit, batch):
     assert settings.task_retry_base_seconds == 60
     assert settings.task_max_attempts == 3
     assert settings.parse_dispatch_interval_seconds == 30
+    assert settings.parse_dispatch_limit == 100
+    assert settings.maintenance_dispatch_limit == 100
     assert settings.ya_metrica_stat_timeout_seconds == 120
+
+
+@pytest.mark.parametrize("limit", [1, 100, 1000])
+def test_dispatch_limit_boundaries(limit):
+    settings = Settings(
+        _env_file=None,
+        ENCRYPTION_SERVICE_KEY="test",
+        PARSE_DISPATCH_LIMIT=limit,
+        MAINTENANCE_DISPATCH_LIMIT=limit,
+    )
+    assert settings.parse_dispatch_limit == limit
+    assert settings.maintenance_dispatch_limit == limit
     assert settings.yandex_service_url == "http://eqsitecms-yandex-service:8000"
     assert settings.seo_service_url == "http://eqsitecms-seo-service:8000"
 
@@ -282,3 +301,26 @@ def test_nats_all_environment_aliases(monkeypatch):
 def test_nats_invalid_configuration(alias, value):
     with pytest.raises(ValidationError):
         NatsSettings(_env_file=None, **{alias: value})
+
+
+def test_runtime_telemetry_settings_defaults_and_bounds():
+    defaults = Settings(_env_file=None, ENCRYPTION_SERVICE_KEY="secret")
+    assert defaults.runtime_progress_ttl_seconds == 600
+    assert defaults.runtime_worker_stall_seconds == 120
+    custom = Settings(
+        _env_file=None,
+        ENCRYPTION_SERVICE_KEY="secret",
+        RUNTIME_PROGRESS_TTL_SECONDS=300,
+        RUNTIME_WORKER_STALL_SECONDS=90,
+    )
+    assert custom.runtime_progress_ttl_seconds == 300
+    assert custom.runtime_worker_stall_seconds == 90
+    with pytest.raises(ValueError, match="RUNTIME_PROGRESS_TTL_SECONDS"):
+        Settings(
+            _env_file=None,
+            ENCRYPTION_SERVICE_KEY="secret",
+            RUNTIME_PROGRESS_TTL_SECONDS=120,
+            RUNTIME_WORKER_STALL_SECONDS=120,
+        )
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, ENCRYPTION_SERVICE_KEY="secret", RUNTIME_WORKER_STALL_SECONDS=5)

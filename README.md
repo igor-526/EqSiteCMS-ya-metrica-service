@@ -1,5 +1,439 @@
 # Ya Metrica Service
 
+## Локальная диагностика Redis (BE-1)
+
+Из каталога сервиса, без рестарта существующих workers, deploy или доступа к кластеру:
+
+```bash
+uv run python tests/runtime/redis_recovery.py --help
+uv run python tests/runtime/redis_recovery.py \
+  --output ../../.cache/eqsite/stabilize-metrica-runtime-ru/BE-1b/runtime.json
+uv run pytest tests/workers/test_celery_app.py tests/workers/test_redis_transport.py tests/runtime/test_runtime_harness.py \
+  tests/unit/test_settings.py tests/integration/test_acceptance_helpers.py
+```
+
+Используется только существующий локальный Redis `eqsitecms-redis:6379`, DB 5/6
+(его опубликованный порт `127.0.0.1:6379`), credentials — через штатные CelerySettings/env/`.env`.
+Внешние адреса и другие Redis DB отклоняются до подключения. TCP relay слушает
+случайный loopback-порт: это не второй broker/stack. Каждый сценарий получает
+UUID-префикс `eqsite:runtime:<uuid>:` и отдельный маршрут `runtime_probe`.
+Регистрируется только диагностическая задача без DB/provider-вызовов;
+canonical `ya_metrica*` queues и backlog не читаются и не очищаются.
+
+До fault записываются исходное/ожидаемое состояние и последствия в соседний
+`*.events.jsonl`. RC-01 закрывает только текущие diagnostic sockets; RC-02
+отбрасывает их данные без FIN/RST со стороны relay, при этом новый клиент
+должен получать PONG. Это application-level blackhole, не доказательство
+воспроизведения TCP/kernel-состояния кластера. После снятия воздействия
+публикуется **новая** diagnostic task: исчезнувший in-flight BRPOP response
+не должен ошибочно считаться отсутствием восстановления consumer.
+Проверяются receipt, а не только PID/PONG. Fault по умолчанию 5 секунд
+(`--fault-seconds`, 1–30), recovery budget 120 секунд
+(`--recovery-seconds`, 1–120); весь прогон ограничен двумя сценариями.
+Diagnostic child завершается, relay закрывается, удаляются только ключи своего
+префикса в DB 5 и DB 6 (не более 100 и cleanup deadline 5 секунд на каждую DB).
+Send-task metadata может появляться в backend даже для diagnostic task; cleanup
+явно покрывает обе DB и записывает отдельные counts. Receipt TTL — 300 секунд.
+Ошибка/blocked дают ненулевой exit, evidence не содержит DSN/credentials.
+Worker сообщает фактические `eventLoop` и `pool` в собственном TTL-ключе,
+который также удаляется при cleanup; `solo` по умолчанию использует native Hub
+на этом стенде. Дополнительный `--pool prefork` проверяет доставку в child process.
+
+`CELERY_BROKER_*` и `CELERY_BACKEND_*` в `.env.example` независимо задают
+socket/connect timeout (default 5 секунд, >0 и ≤30), keepalive, timeout retry
+(default true), health-check interval (default 10 секунд, >0).
+Broker reconnect включён также на startup, число попыток не ограничено;
+штатный Celery backoff сохраняется. Backend retry ограничен
+`CELERY_BACKEND_MAX_RETRIES` (default 3, 0–10).
+Constructor tests проверяют реальные Redis pool kwargs отдельно для broker/backend.
+Одних socket timeouts недостаточно для asynchronous BRPOP: установленный Kombu
+ожидает readable event перед чтением ответа, а health-check проверяет subclient,
+не ожидающий BRPOP. Factory выбирает service-owned `workers.redis_transport:Transport`
+только для этого приложения, без глобального monkeypatch библиотек.
+Каждый отправленный BRPOP получает monotonic deadline: server blocking timeout
+(по умолчанию 1 секунда) + `CELERY_BROKER_SOCKET_TIMEOUT_SECONDS` (5 секунд).
+Native poll cycle проверяет его перед повторной регистрацией BRPOP; при отсутствии
+готового ответа отключает только зависшее соединение и поднимает Redis ConnectionError
+в штатный Celery reconnect/backoff. При готовом ответе приоритет у чтения; завершённый
+read снимает deadline. При QoS backpressure проверка ждёт возможности consume:
+это deadline конкретного transport command, не watchdog/restart worker или бизнес-задачи.
+Фактическая задержка включает native poll scheduling, поэтому проверяется receipt ≤120s,
+а не обещается жёсткое восстановление за 6 секунд. Новых timer callbacks нет.
+Для `rediss` factory явно включает TLS с проверкой сертификата (`CERT_REQUIRED`),
+чтобы custom transport не терял SSL при выборе по URL; backend остаётся штатным.
+RC-02 FAIL→PASS относится только к локальному relay reproducer; причина исходного
+кластерного сбоя и внешняя доставка остаются unchecked. Lockfile не изменён.
+
+PG acceptance fixtures используют текущую `eqsitecms-db-ya-metrica:5432`
+из service `.env` через существующий опубликованный `127.0.0.1:5439`.
+`TEST_DATABASE_URL`, если задан, обязан совпасть по DB/user/password и одному
+из этих локальных адресов (`db-ya-metrica`/`localhost` также допустимы).
+Вторая БД `_test` и новый permit не нужны. Создаётся только случайная схема
+`eqsite_runtime_<uuid>` внутри app DB с search_path без public fallback;
+в finally удаляется ровно эта схема, включая частичный setup.
+Canonical public schema не меняется. NATS helper по-прежнему использует свой
+существующий runner-контракт — этот unit не меняет его и не запускает NATS acceptance.
+Полный suite отложен до BE-5; внешнюю эксплуатацию выполняет пользователь.
+
+## Freshness, coalescing, bounded dispatch и runbook восстановления backlog (BE-2)
+
+Три periodic beat entries (`dispatch_ready`, `dispatch_maintenance`, `replay_intents`)
+публикуют явный `options.expires=60`. Короткий expiry не добавляется к `process_account`,
+`cleanup_tick` и `merge_tick`. Старые сообщения без `expires` не становятся просроченными
+после обновления конфигурации. Истечение Redis-сигнала не отменяет и не удаляет PostgreSQL
+`metrica_pending_parse_intents` / `metrica_parse_runs` / `metrica_parse_tasks` /
+`metrica_maintenance_operations`; Redis — только disposable wakeup, а не durable источник истины.
+
+Каждый тип periodic pass (`dispatch_ready`, `dispatch_maintenance`, `replay_intents`)
+использует отдельный owner-token guard в broker DB 5 через `run_periodic_dispatch`:
+`SET NX PX` (TTL 60 секунд), периодическое token-safe продление (`PEXPIRE` каждые
+`TTL / 3`), локальный monotonic deadline check перед DB/peer/broker шагами и
+token-safe compare-and-delete в `finally`. Потеря ownership или ошибка продления
+поднимает `DispatchOwnershipLost` (`RuntimeError`, без Celery autoretry), отменяет
+и дожидается завершения рабочей корутины до освобождения ключа и не перезаписывает
+ключ/курсор нового владельца. Guard использует существующий Redis pool Kombu,
+включая credentials/TLS/socket options; diagnostic `global_keyprefix` применяется
+явно. Busy pass не открывает DB session; ошибка Redis не даёт незащищённый проход.
+Redis lease остаётся **advisory coalescing** (на уже истёкшем lock гарантию без
+дублей обеспечивает только PostgreSQL claim/lifecycle fencing).
+
+Bounded discovery и fairness без starvation:
+
+- `PARSE_DISPATCH_LIMIT` (default `100`, `1..1000`) ограничивает за цикл выборку
+  expired-lease recovery и ready queued tenants (`ready_only=True`, исключая
+  delayed retries и занятые running accounts) и число возвращаемых/отправляемых
+  account signals; keyset-выборка по `equestrian_id` (SQL `LIMIT`, без `OFFSET`
+  и без unbounded list + slice) продолжает обход с wraparound через owner-fenced
+  cursor в Redis DB 5 (`<guard_key>:cursor`, TTL 3600s).
+- `MAINTENANCE_DISPATCH_LIMIT` (default `100`, `1..1000`) задаёт общий бюджет
+  цикла для `dispatch_maintenance` (сначала `cleanup`, остаток — `merge`, приоритет
+  maintenance и PostgreSQL lease/fencing сохраняются) и лимит `replay_intents`.
+
+### Локальный RT-BQ harness (`BQ-01..03`)
+
+```bash
+uv run python tests/runtime/backlog_recovery.py
+uv run python tests/runtime/backlog_recovery.py \
+  --output ../../.cache/eqsite/stabilize-metrica-runtime-ru/BE-2c/reproducer-after.json
+uv run pytest tests/runtime/test_backlog_recovery.py \
+  tests/workers/test_dispatch_guard.py tests/workers/test_metrica_parse_tasks.py \
+  tests/workers/test_maintenance_runtime.py
+uv run pytest tests/integration/test_maintenance_dispatch_postgres.py -m infrastructure
+```
+
+Harness использует только существующие локальный Redis DB 5/6 (`eqsite:runtime:<uuid>:`
+prefixes, маршруты `backlog_probe` и `old_backlog_probe`) и существующую локальную
+PostgreSQL сервиса (временная owned-схема `eqsite_runtime_<uuid>` через `app_pg_context()`,
+без второго `_test` DB, без provider HTTP вызовов и без касания canonical `ya_metrica*`):
+
+- **BQ-01 (freshness и rediscovery):** 3 production beat entries через настоящий Celery
+  `Scheduler` проверяются на реальном wire (`expires <= 60s`), 3 заведомо expired сигнала
+  отклоняются worker (`expiredExecuted=0`), а независимая PostgreSQL session подтверждает,
+  что durable parse task / pending intent / cleanup op не удалены и переоткрываются
+  следующим циклом.
+- **BQ-02 (coalescing, long-pass, fencing и claim):** 8 конкурентных потоков (`maxActive=1`),
+  освобождение после ошибки, token-safe release, смерть дочернего процесса + TTL recovery,
+  long-pass renewal и `DispatchOwnershipLost` при внешней потере lease; на реальной PostgreSQL —
+  отложенный tenant (`next_attempt_at > now`) не блокирует готовых, cleanup-fenced tenant
+  исключён, завершённая задача (`succeeded`) не выполняется повторно, два конкурентных claim
+  в разных DB sessions дают ровно один `running` owner.
+- **BQ-03 (finite old no-expiry signals и bounded recovery):** конечный набор из 6 старых
+  `metrica.dispatch_ready` сигналов с `expires=null` обрабатывается настоящим Celery worker
+  под `run_periodic_dispatch` + Redis DB 5 cursor против реальной PostgreSQL (`limit=2`,
+  5 готовых аккаунтов, 1 уже `succeeded`, 2 pending intents, 2 cleanup + 2 merge ops):
+  ни один проход не превышает `limit`, fairness wraparound доходит до всех 5 аккаунтов,
+  повторные старые сигналы дают 0 дублей результатов/claims, `MaintenanceDispatchService`
+  соблюдает общий бюджет с приоритетом cleanup, а независимый readback подтверждает
+  сохранность всех durable строк PostgreSQL.
+- **Cleanup audit:** дочерние процессы останавливаются, удаляются только owned ключи
+  в DB 5 и DB 6 (`≤100`, post-cleanup residual `{"5": 0, "6": 0}`) и owned PG-схема
+  (`pgSchemaDropped=true`). `--baseline` предназначен только для исходной pre-BE-2 revision.
+
+### Production Backlog Recovery Runbook (только по отдельному approval)
+
+**Граница ответственности:** локальный `RT-BQ` (`productionBacklogClosed=false`) НЕ
+выполняет и НЕ подтверждает восстановление production backlog (внешние `EXT-01`/`EXT-02`
+остаются открытыми). Автоматический `FLUSHDB` / purge очередей и массовое удаление
+заданий запрещены как часть запуска/деплоя сервиса. Любой read-only snapshot кластера
+и последующие мутации требуют **отдельного явного approval оператора/пользователя**
+после согласования capacity, лимитов провайдера и окна отката.
+
+1. **Read-only inventory (без выгрузки secrets/payload):**
+   - Зафиксировать агрегированные counts и возраст сообщений по очередям (`ya_metrica`,
+     `ya_metrica_cleanup`, `ya_metrica_merge`), по типам задач (`dispatch_ready`,
+     `dispatch_maintenance`, `replay_intents` vs `process_account`, `cleanup_tick`,
+     `merge_tick`), наличие/отсутствие `headers.expires`, а также `unacked`/`reserved`.
+   - Сравнить с источником истины в PostgreSQL: число строк в `metrica_parse_tasks`
+     по статусам (`queued` ready vs deferred `next_attempt_at > now`, `running` с живым/истёкшим
+     lease, `succeeded`/`failed`/`cancelled`), `metrica_pending_parse_intents` (`pending`)
+     и `metrica_maintenance_operations` (`cleanup`/`merge` по статусам).
+   - Не приравнивать число Redis-сообщений к числу DB-задач и не удалять `process_account` /
+     `cleanup_tick` / `merge_tick` или durable DB-строки как якобы эквивалентные старым
+     periodic сигналам.
+2. **Freshness-оценка:**
+   - Новые periodic сигналы после выката живут ≤60s; накопленные старые сигналы без `expires`
+     не истекают сами, поэтому перед включением подачи их объём и состав должны быть
+     зафиксированы на шаге 1.
+   - Повторные старые `dispatch_*` сигналы под guard+fencing не должны порождать повторные
+     бизнес-результаты, но создают нагрузку на worker/DB/peer при бесконтрольной подаче.
+3. **Ограниченный rollout и rate limits (после отдельного approval):**
+   - Зафиксировать baseline CPU/RAM/DB connections/ошибок до включения подачи.
+   - Вводить подачу ограниченно через `PARSE_DISPATCH_LIMIT` (default `100`, допустимо
+     временно снизить в диапазоне `1..1000` на этапе разбора) и `MAINTENANCE_DISPATCH_LIMIT`
+     (default `100`, `1..1000`), сохраняя приоритет maintenance (`cleanup` → `merge`).
+   - Численные квоты внешнего провайдера Яндекс.Метрики и целевые пороги CPU/DB
+     согласуются оператором до начала разбора.
+4. **Stop thresholds (немедленная пауза дальнейшей подачи):**
+   - Насыщение CPU, PostgreSQL или внешнего провайдера относительно baseline;
+   - Рост ошибок обработки / peer / storage;
+   - Любой признак повторного бизнес-эффекта;
+   - Отсутствие наблюдаемого прогресса разбора в течение **120 секунд**.
+   - Действие при срабатывании STOP: остановить дальнейшую подачу/снизить лимит или
+     поставить dispatch на паузу и разобрать причину — **не** выполнять слепой restart
+     и **не** выполнять автоматический purge очередей или DB.
+5. **Rollback:**
+   - Возврат к предыдущей согласованной версии образа/конфигурации (при необходимости
+     с `MAINTENANCE_RUNTIME_ENABLED=false`) при полном сохранении таблиц PostgreSQL
+     (`metrica_pending_parse_intents`, `metrica_parse_runs`, `metrica_parse_tasks`,
+     `metrica_maintenance_operations`) и содержимого Redis-очередей.
+   - Явное ограничение: rollback останавливает новый код, но **не** удаляет и не
+     «исправляет» уже накопленные старые сообщения без `expires`.
+
+## Durable handoff, безопасная корреляция и CT-DC контракт (BE-3)
+
+### Цепочка корреляции и поля диагностики
+
+Сервис связывает входящую команду с сохранённым результатом по цепочке
+`job_id → intent/run → DB task → терминальный исход` без изменения wire-контракта и схемы БД:
+
+- **`ParseRunHandler` (`Parse command ack:` / `Parse command retry:`):**
+  `outcome` (`enqueued`, `waiting`, `duplicate`, `already_active`, `binding_missing`,
+  `invalid_range`, `retry`), `job_id`, `run_id`, `task_ids`, `equestrian_id`.
+  Если `ParseEnqueueService.enqueue()` вернул `None` (durable wait при maintenance),
+  фиксируется `outcome=waiting` с `run_id=None task_ids=None`, а не `outcome=enqueued`.
+- **`ParseEnqueueService` (`Parse enqueued:` / `Parse intent waiting|skipped:` / `Parse dispatch failed after commit:`):**
+  `outcome` (`enqueued`, `waiting`, `skipped`), `decision`, `job_id`, `run_id`, `task_ids`,
+  `equestrian_id`, `replay`. При сбое Celery dispatch после commit транзакции фиксируется
+  `outcome=waiting` (восстанавливается периодическим dispatch по PostgreSQL).
+- **`ParseIntentReplayService` (`Parse intent replay admitted|waiting|skipped|deferred:`):**
+  `outcome` (`enqueued`, `waiting`, `skipped`), `reason`, `job_id`, `run_id`, `task_ids`,
+  `equestrian_id`.
+- **`TaskRunner` (`Parse start:` / `Parse error:` / `Parse retry deferred:` / `Parse lease lost:` / `Parse finish:`):**
+  `outcome` (`running`, `completed`, `waiting`, `failed`, `skipped`), `status`
+  (`succeeded`, `retry_resolved`, `failed`), `job_id` (best-effort чтение из `metrica_parse_runs`),
+  `run_id`, `task_id`, `equestrian_id`, счётчики страниц/строк и длительность.
+
+**Политика безопасности логов:** в логи **никогда** не пишутся raw payload команды,
+ID аккаунта Яндекса (`yandex_account_id`), `counter_id`, OAuth/API tokens, peer URLs и
+exception text/tracebacks.
+
+### ACK ≠ завершение парсинга и неизменность контракта
+
+- NATS `ack` означает только устойчивую фиксацию intent/run в PostgreSQL или допустимый
+  доменный исход ACK-карты (`duplicate`, `already_active`, `binding_missing`, `invalid_range`,
+  durable `waiting`), а **не** успешное завершение парсинга.
+- Терминальный успех подтверждается только сохранёнными статусами (`metrica_parse_tasks.status='succeeded'`,
+  `finished_at IS NOT NULL`) и результатами в PostgreSQL, а не одним NATS ACK или Celery task ID.
+- Wire-контракт envelope v1 (`schema_version=1`, `provider="ya_metrica"`), subject
+  `commands.parse.ya_metrica.run`, stream `PARSE_COMMANDS`, durable `ya-metrica-parse-run`
+  и карта `ack`/`nak`/`term` (`PermanentCommandError → term`, transient/storage errors → `nak`,
+  успешный commit/доменные исходы → `ack`) сохраняются без изменений; AsyncAPI не меняется.
+
+### Локальная проверка IT-DC и CT-DC
+
+Из `services/ya-metrica-service` (без публикации бизнес-команд в живой NATS):
+
+```bash
+uv run pytest tests/integration/test_runtime_durable_postgres.py -m infrastructure
+uv run python tests/runtime/parse_contract_pair.py --help
+uv run python tests/runtime/parse_contract_pair.py \
+  --output ../../.cache/eqsite/stabilize-metrica-runtime-ru/BE-3/ct-dc-pair.json
+```
+
+- **IT-DC (`DC-01..03`):** реальная локальная PostgreSQL (`eqsitecms-db-ya-metrica` в owned
+  схеме `eqsite_runtime_<uuid>`) с проверкой persisted state из новой независимой DB session:
+  сбой до commit (без ACK, rollback невидим новой session, повтор успешен), сбой после commit
+  до Celery publish (восстановление через `ParseDispatchService`/`TaskRunner`), сбой после
+  commit до ACK (redelivery по `job_id` дедуплицируется без второго run), два одновременных
+  `claim` в разных DB sessions (≤1 `running` на аккаунт), maintenance wait → replay →
+  persisted terminal success и rollback claim/reconcile.
+- **CT-DC (`DC-04`):** production-код `services/seo-service` (`YaMetricaParseProvider`,
+  `ParseCommand`, `ParseCommandPublisher`) строит wire payload/headers в своём lockfile `.venv`,
+  а production `ParseCommand` / `ParseRunHandler` / `ParseRunConsumer` сервиса
+  `ya-metrica-service` валидирует их и полную матрицу `ack`/`nak`/`term` в своём lockfile `.venv`,
+  без публикации в живой брокер. Отсутствие peer env/lockfile завершает прогон статусом
+  `blocked` (exit code `2`) без синтетической подмены.
+- **Граница внешнего gap (`EXT-01`):** локальные IT-DC и CT-DC подтверждают durable handoff,
+  корреляцию и совместимость DTO/handler/ACK-карты, но **не** закрывают live cluster / real
+  Yandex provider end-to-end (`EXT-01` остаётся unchecked до отдельного согласования).
+
+## Профилирование памяти API и lifecycle-исправление (BE-4)
+
+### Воспроизведённый retaining path и причинное исправление
+
+Локальное профилирование API (`tests/runtime/memory_profile.py`, cgroup v2 `512 MiB` без swap)
+подтвердило монотонный рост памяти в `src/workers/maintenance_runtime.py`:
+
+- **Корневая причина в ownership BE-4:** цикл `relay_results()` выполняется каждую секунду
+  (`MAINTENANCE_RELAY_INTERVAL_SECONDS=1`) и на каждом тике вызывает `create_parse_services(session)`.
+  В `dependency-injector` передача process-global провайдеров (`settings_container`,
+  `clients_container`, `celery_app_provider`) в новый экземпляр `ServicesContainer` регистрирует
+  дочерние `Dependency`/`DependenciesContainer` временного графа в глобальных кортежах
+  `.overrides` и никогда не освобождает их без `reset_override()`. В результате каждый тик
+  навсегда удерживал временные `ServicesContainer`, `RepositoriesContainer`, `AsyncSession`
+  и `MaintenanceResultPublisher` (~28–38 KiB traced heap/тик; при 1 тик/с это >130 MiB/час).
+- **Причинное исправление (без повышения лимита памяти и без циклических рестартов):**
+  - `src/workers/maintenance_runtime.py`: `_detach_service_graph(graph)` в `finally` каждого
+    тика `relay_results()` сбрасывает временные overrides и освобождает граф и сессию.
+  - `src/clients/nats/client.py`: `connect()` закрывает существующее не-подключённое
+    соединение перед созданием нового `NATS()`; `close()` перехватывает `OSError` при `drain()`
+    и гарантированно закрывает соединение и сбрасывает ссылки.
+  - `src/clients/nats/consumers/parse_run.py`: `start()` очищает незакрытую предыдущую
+    подписку/завершённую задачу через `stop()` до повторного `pull_subscribe()`.
+  - `src/main.py`: `supervise_nats()` изолирует ошибки `client.close()` в `finally`, не
+    прерывая цикл перезапуска/остановки.
+
+### Воспроизведение, измеренная overhead и режимы harness
+
+Из `services/ya-metrica-service` (используется существующий локальный NATS в изолированном
+временном stream `DIAG_MEM_*` с обязательным удалением; активные бизнес-subjects и внешние
+провайдеры не вызываются):
+
+```bash
+# 1. Self-tests и детерминированные lifecycle-тесты
+uv run pytest tests/runtime/test_memory_lifecycle.py tests/unit/test_lifespan_nats.py tests/unit/test_nats_client.py
+
+# 2. Короткий диагностический before/after профиль (НЕ является каноническим 150-мин MM-01 PASS)
+PYTHONPATH=src:. uv run python tests/runtime/memory_profile.py \
+  --mode short_diagnostic --profile both --seed 20261209 --memory-limit-mib 512 \
+  --warmup-seconds 3 --measurement-seconds 15 --sample-interval-seconds 0.5 \
+  --cycles-per-sample 6 --relay-ticks-per-cycle 6 --nats-reconnect-cycles 2 \
+  --http-health-requests-per-cycle 2 --cgroup-wrapper require \
+  --output ../../.cache/eqsite/stabilize-metrica-runtime-ru/BE-4/profile-after.json
+
+# 3. Канонический MM-01 soak (512 MiB cgroup v2, 30 мин warm-up + 120 мин measurement × 2 ≈ 5 ч)
+PYTHONPATH=src:. uv run python tests/runtime/memory_profile.py \
+  --mode canonical_mm01 --profile both --seed 20261209 --memory-limit-mib 512 \
+  --cgroup-wrapper require \
+  --output ../../.cache/eqsite/stabilize-metrica-runtime-ru/BE-4/profile-canonical-after.json
+```
+
+- **Измеренная инструментальная overhead (`tracemalloc(8)`):** `rss_delta_mib=0.0 MiB`,
+  `tracemalloc_baseline=1.36 KiB` (peak `137.93 KiB`). Метрики process `VmRSS`/`VmHWM` и
+  cgroup v2 `working_set = memory.current - inactive_file` учитываются раздельно.
+- **Сравнение `short_diagnostic` (512 MiB cgroup v2, `seed=20261209`, 3s warm-up + 15s measurement):**
+  - `load` before → after: `net_rss_mib` `+30.77 MiB → +0.35 MiB`,
+    `cgroup_working_set.net_mib` `+30.73 MiB → +0.58 MiB`,
+    `tracemalloc_delta_kib` `+7083.77 KiB → +23.93 KiB`,
+    `max_override_growth` `252 → 0`, `dynamic_container_growth` `504 → 0`.
+  - `idle` before → after: `tracemalloc_delta_kib` `+1482.86 KiB → +25.33 KiB`,
+    `max_override_growth` `14 → 0`, `dynamic_container_growth` `28 → 0`.
+
+### Безопасность evidence и явные ограничения
+
+- **Запрет raw heap/secrets:** harness сохраняет только redacted-агрегаты (RSS, cgroup working set,
+  число задач/клиентов/callbacks/overrides, top `tracemalloc` file:lineno и счётчики типов) и
+  fail-closed блокирует запись при обнаружении URL-credentials, Bearer-токенов и секретов.
+  Raw heap dumps не создаются и не экспортируются.
+- **Short diagnostic ≠ MM-01 PASS:** режим `short_diagnostic` помечается
+  `canonical_mm01_compliant=false` и `slope_window_sufficient=false`; он доказывает устранение
+  конкретного retaining path, но не заменяет канонический 150-минутный MM-01 soak.
+- **DI closure BE-5a:** `service_graph_scope()` в `containers/application.py` освобождает
+  только overrides временного графа в синхронном `finally`, включая отмену/ошибку.
+  Delivery handlers, relay и Celery parse/maintenance entrypoints используют общий scope
+  внутри session scope; process-global providers и одновременно работающие графы сохраняются.
+  Новые вызовы `create_parse_services(session)` также должны использовать этот scope.
+- **Production finding и инвалидация:** без production heap-дампа и канонического soak локальный
+  профиль не закрывает исходный production OOM инцидент целиком. Любой lifecycle diff в BE-5
+  инвалидирует прежние after-профили и требует финального owner after-profile + независимого QG.
+
+### Readiness API (BE-5a)
+
+`GET /health` сохраняет `200 {"status":"ok"}` независимо от зависимостей.
+Public Read `GET /ready` на API-порту 8000 возвращает `200 {"status":"ready"}`
+только при успешных PostgreSQL `SELECT 1`, Redis DB 5 `PING` и готовом API NATS consumer
+(connection connected, consumer running, supervisor не завершён). При включённом maintenance
+runtime его connection/consumers/supervisor также должны быть готовы. До startup, после
+shutdown, при outage или завершении supervisor ответ — прямой JSON `503 {"status":"not_ready"}`,
+не HTTPException с преобразованием в 400. Cookie/Authorization не влияют на результат.
+
+PG/Redis probes выполняются параллельно в одной группе с deadline 1.8s, оставляющим
+запас до общего бюджета 2s для unwinding. Отмена запроса не поглощается; sibling probes
+отменяются и освобождаются до возврата. Redis client принадлежит probe и закрывается
+в `finally`, PG connection возвращается в существующий API pool. Probe не читает бизнес-очереди,
+не создаёт NATS consumer, не обращается к провайдеру и не означает завершение job.
+
+Финальная валидация сервиса и канонический after-profile MM-01 остаются BE-5c;
+production scrape PASS не заявляется.
+
+### Worker progress, Prometheus `/metrics` и infra handoff (BE-5b)
+
+Public Read `GET /metrics` обслуживается на том же API-порту **8000** (Prometheus
+Text Exposition 0.0.4, `text/plain; version=0.0.4; charset=utf-8`), одинаково для
+anonymous и caller с `Cookie`/`Authorization`, без auth challenge и раскрытия
+секретов, DSN, query payload или tenant/account/job labels. Общий бюджет scrape
+ограничен `1.8s`; при недоступности любого источника возвращается `200` с
+валидным exposition, `ya_metrica_metrics_source_up{source="..."} 0`,
+`ya_metrica_worker_progress_state{state="unknown"} 1` и **без подмены неизвестного
+значения нулём** (зависимые gauge/counter отсутствуют).
+
+- **Очереди (`redis_queue`)**: один bounded pipeline в существующей Redis DB 5 —
+  `LLEN` и `LINDEX -1` (O(1), без `LRANGE` по всему backlog) для
+  `ya_metrica`, `ya_metrica_cleanup`, `ya_metrica_merge`; минимальная десериализация
+  только временных метаданных (`enqueued_at`/`timestamp`, лимит размера 64 KiB) без
+  чтения бизнес-payload. Сообщения без валидной метки времени дают
+  `ya_metrica_queue_oldest_age_known=0` и опущенный `oldest_age_seconds` (не `0`).
+- **Прогресс worker (`worker_progress`, `worker_consumer`)**: фиксированный keyspace
+  в существующей Redis DB 5 с `RUNTIME_PROGRESS_TTL_SECONDS=600` (обязательно больше
+  `RUNTIME_WORKER_STALL_SECONDS=120`): `ya-metrica:runtime:worker:{progress,consumer,oom}`.
+  Записи формируются только реальными хуками worker (`worker_ready`, `lease`,
+  постраничный `checkpoint` в `StatIngestionService`, `completion` в задачах
+  parse/maintenance/dispatch/replay, `worker_shutdown` и non-blocking reconnect-счётчик
+  в `workers.redis_transport`), без фонового fake-heartbeat, маскирующего зависание.
+  Состояния: `idle` (пустая очередь без активной задачи — никогда не stalled),
+  `progressing` (длительная задача с регулярными checkpoint/lease — без ложных
+  срабатываний), `stalled` (непустой backlog или активная задача без прогресса
+  ≥120s — видимо мониторингу ≤150s), `unknown` (ключ истёк по TTL или Redis
+  недоступен).
+- **Память API и child OOM (`api_memory`, `worker_child_oom`)**:
+  память процесса/cgroup API отдаётся под префиксом `ya_metrica_api_*`.
+  Worker child OOM (`ya_metrica_worker_child_oom*_total`) читается **только** из
+  telemetry worker (его собственный cgroup v2 `memory.events` без privileged host
+  access); счётчики API/host никогда не выдаются за worker OOM. `SIGKILL`
+  (`exitcode=-9`) без подтверждённого прироста cgroup `oom`/`oom_kill` учитывается
+  отдельно как `ya_metrica_worker_child_sigkill_unverified_total` и не объявляется
+  доказанным OOM.
+
+#### Локальная проверка (без бизнес/провайдерных запросов)
+
+```bash
+uv run pytest tests/api/test_runtime_health.py tests/unit/test_runtime_health.py tests/api/test_health.py -q
+```
+
+Real-Redis DB 5 проверка `test_it_rh_real_redis_db5_progress_states_ttl_expiry_and_scrape`
+использует изолированный UUID-префикс `eqsite:runtime:rh:<uuid>:` и удаляет только
+свои ключи, не затрагивая канонические очереди `ya_metrica*`.
+
+#### Инфраструктурный handoff (для отдельного approved infra change)
+
+В этом change **не** правятся Helm/manifests/deploy и **не** выполняется внешний
+кластерный rollout или production scrape:
+
+- **HTTP probes (без `curl` exec — `curl` отсутствует в образе):**
+  - `livenessProbe`: `httpGet` `GET /health` порт `8000`, `periodSeconds: 10`,
+    `timeoutSeconds: 3`, `failureThreshold: 3`. Не завязывать liveness на
+    зависимости (dependency outage не должен вызывать restart storm).
+  - `readinessProbe`: `httpGet` `GET /ready` порт `8000`, `periodSeconds: 10`,
+    `timeoutSeconds: 3`, `failureThreshold: 2`, startup budget `≥120s`.
+- **Prometheus scrape target:** переключить scrape на API-порт **`8000`**, путь
+  **`/metrics`**; удалить несоответствующий порт **`9000`** только в отдельном
+  infra change.
+- **Алерты и пороги:** `ya_metrica_worker_stalled == 1` (порог 120s, окно
+  обнаружения ≤150s), `ya_metrica_metrics_source_up == 0` и
+  `ya_metrica_worker_progress_state{state="unknown"} == 1` отслеживать отдельно
+  от нулевого backlog. Не откатывать новые probes обратно на отсутствующий `curl`
+  и не удалять автоматически очереди backlog. Production scrape PASS не заявляется.
+
 Внутренний адаптер Яндекс.Метрики: список счётчиков и асинхронная загрузка
 статистики страниц и поисковых запросов конюшни. Python/FastAPI, SQLAlchemy Core,
 PostgreSQL, Alembic, NATS JetStream, Celery/Redis; Sentry опционален.
@@ -19,6 +453,8 @@ PG/NATS acceptance остаётся открытым; merge algorithm — тол
 | M6 | GET | `/api/metrica/search-query-stats/ranking` | Private Peer Read exception; доверенный seo-service | 200 / ошибка 400 | то же |
 | M7 | GET | `/api/metrica/tasks` | Internal Trusted Network Read exception; CMS backend | UUID selector: 200 / query 400; missing/invalid selector: 401 | то же, credentials игнорируются |
 | H1 | GET | `/health` | Public Read; любой | 200 | то же |
+| H2 | GET | `/ready` | Public Read; любой | 200 ready / 503 not_ready | то же |
+| H3 | GET | `/metrics` | Public Read; любой | 200 Prometheus exposition | то же |
 
 M1 получает зашифрованный `access_token` в query, расшифровывает в памяти и
 запрашивает список счётчиков. Не передавайте открытый токен и не сохраняйте query

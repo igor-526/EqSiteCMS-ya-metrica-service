@@ -14,6 +14,7 @@ dependencies = [
     "fernet>=1.0.1",
     "httpx>=0.28.1",
     "nats-py>=2.15.0",
+    "prometheus-client>=0.26,<1",
     "pydantic-settings>=2.10",
     "sentry-sdk[fastapi,sqlalchemy]>=2.47",
     "sqlalchemy>=2.0",

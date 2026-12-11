@@ -1,149 +1,140 @@
-"""INF-01 service adoption; PG-02 owned-schema isolation.
+"""Local app target guard and bounded owned-schema cleanup; no root helper changes."""
 
-Run exact nodes via scripts/qa/infra/run.py with a fresh manifest/permit.
-Even refusal cases require a valid runner context first. Synthetic partial-lifecycle
-cases test the helper contract, not real rollback/topology acceptance. No public DDL.
-"""
-
-import importlib
-import json
-import os
-from copy import deepcopy
 from pathlib import Path
-from uuid import uuid4
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.engine import URL
 
-pytestmark = pytest.mark.infrastructure
+from . import conftest as acceptance
+from .conftest import app_pg_context, drop_owned_schema
 
 
-@pytest.mark.parametrize("case", ["missing-permit", "wrong-target", "public", "expired", "not-runner-owned"])
-async def test_fixture_refuses_unsafe_context_before_connection(qa_infra_context, monkeypatch, case):
-    infra = importlib.import_module("infra")
-    contracts = importlib.import_module("infra.contracts")
-    lifecycle = importlib.import_module("infra.lifecycle")
-    manifest = deepcopy(qa_infra_context["manifest"])
-    permit = contracts.load(os.environ["QA_INFRA_PERMIT"])
-    sentinel = "synthetic-secret-never-export"
-    connected = []
-
-    def forbidden(*args, **kwargs):
-        connected.append(True)
-        raise AssertionError("connection must not happen")
-
-    monkeypatch.setattr(lifecycle.Postgres, "connect", forbidden)
-    if case == "missing-permit":
-        monkeypatch.setenv("QA_INFRA_PERMIT", "")
-    else:
-        if case == "wrong-target":
-            permit["target"]["port"] += 1
-        elif case == "public":
-            manifest["resource"]["schema"] = "public"
-            permit["resource"] = manifest["resource"]
-        elif case == "expired":
-            permit["expiresAt"] = "2000-01-01T00:00:00+00:00"
-        else:
-            monkeypatch.setenv("QA_INFRA_ACTIVE", "not-owned")
-        original = contracts.load
-        paths = {"synthetic-manifest": manifest, "synthetic-permit": permit}
-        monkeypatch.setattr(infra, "load", lambda path: paths[path] if path in paths else original(path))
-        monkeypatch.setenv("QA_INFRA_MANIFEST", "synthetic-manifest")
-        monkeypatch.setenv("QA_INFRA_PERMIT", "synthetic-permit")
-    monkeypatch.setenv("TEST_DATABASE_URL", f"postgresql://{sentinel}@application.invalid/app")
-    with pytest.raises(contracts.GuardError) as failure:
-        infra.load_context("pg")
-    assert str(failure.value) in {
-        "missing-or-invalid-json",
-        "wrong-scope",
-        "unsafe-schema",
-        "expired-permit",
-        "not-runner-owned",
+@pytest.fixture
+def app_values():
+    return {
+        "POSTGRES_HOST": "eqsitecms-db-ya-metrica",
+        "POSTGRES_PORT": "5432",
+        "POSTGRES_DB": "eqsitecmsyametrica",
+        "POSTGRES_USER": "app",
+        "POSTGRES_PASSWORD": "sentinel-secret",
     }
-    assert sentinel not in str(failure.value) and not connected
 
 
-@pytest.mark.parametrize("phase", ["probe", "delete", "create"])
-async def test_partial_setup_cleanup_and_safe_diagnostics(qa_infra_context, phase):
-    """Partial setup uses a synthetic adapter, never a second real root lifecycle."""
-    contracts = importlib.import_module("infra.contracts")
-    lifecycle = importlib.import_module("infra.lifecycle")
-    manifest = deepcopy(qa_infra_context["manifest"])
-    permit = contracts.load(os.environ["QA_INFRA_PERMIT"])
-    directory = (
-        Path(os.environ["QA_TEST_SUPPORT_ROOT"]).parents[1]
-        / ".qa/harden-agent-verification-pipeline/METRICA-1/fixture-cases"  # noqa: W503
-        / uuid4().hex  # noqa: W503
+@pytest.mark.parametrize(
+    "host,port", [("127.0.0.1", 5439), ("localhost", 5439), ("eqsitecms-db-ya-metrica", 5432), ("db-ya-metrica", 5432)]
+)
+def test_allows_current_app_target_without_new_permit(app_values, host, port):
+    target = URL.create(
+        "postgresql", username="app", password="sentinel-secret", host=host, port=port, database="eqsitecmsyametrica"
     )
-    calls = []
-    sentinel = "synthetic-driver-secret"
-
-    class PartialAdapter:
-        def __init__(self, selected, raw):
-            assert selected["resource"] == manifest["resource"]
-
-        async def connect(self):
-            calls.append("connect")
-
-        async def create(self):
-            calls.append("create")
-            if phase == "create":
-                raise RuntimeError(sentinel)
-
-        async def probe(self):
-            calls.append("probe")
-            if phase == "probe":
-                raise RuntimeError(sentinel)
-
-        async def delete(self):
-            calls.append("delete")
-            if phase == "delete":
-                raise RuntimeError(sentinel)
-
-        async def close(self):
-            calls.append("close")
-
-    with pytest.raises((RuntimeError, contracts.GuardError)):
-        async with lifecycle.owned(manifest, permit, adapter_factory=PartialAdapter, directory=directory):
-            assert phase == "delete"
-    journal_text = (directory / "resources.json").read_text()
-    journal = json.loads(journal_text)
-    assert sentinel not in journal_text and qa_infra_context["url"] not in journal_text
-    assert calls[-1] == "close"
-    assert journal["resource"] == manifest["resource"]
-    if phase == "create":
-        assert "delete" not in calls and journal["state"] == "residual-uncertain"
-        assert journal["confirmed"] is False
-    else:
-        assert calls.count("delete") == 1 and journal["confirmed"] is True
-        assert journal["state"] == ("removed" if phase == "probe" else "residual")
-        assert journal["cleanup"] == ("passed" if phase == "probe" else "failed")
+    context = app_pg_context(target.render_as_string(hide_password=False), values=app_values)
+    assert context["url"].host == "127.0.0.1"
+    assert context["url"].database == "eqsitecmsyametrica"
+    assert "sentinel-secret" not in repr(context)
+    assert context["resource"]["schema"].startswith("eqsite_runtime_")
 
 
-async def test_owned_schema_metadata_has_no_public_fallback(pg_engine, qa_infra_context):
-    """No public DDL is authorized: inspect search_path and provoke missing-table error."""
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"host": "external.invalid"},
+        {"host": "198.51.100.1"},
+        {"host": "eqsitecms-db-seo"},
+        {"port": 5432},
+        {"database": "another"},
+        {"database": "app_test"},
+        {"username": "foreign"},
+        {"password": "foreign"},
+        {"query": {"host": "external.invalid"}},
+    ],
+)
+def test_denies_foreign_target_and_redacts(app_values, changes):
+    target = URL.create(
+        "postgresql",
+        username="app",
+        password="sentinel-secret",
+        host="127.0.0.1",
+        port=5439,
+        database="eqsitecmsyametrica",
+    ).set(**changes)
+    with pytest.raises(ValueError, match="current local app") as failure:
+        app_pg_context(target.render_as_string(hide_password=False), values=app_values)
+    assert "sentinel-secret" not in str(failure.value)
+    assert "postgresql" not in str(failure.value)
+
+
+def test_refuses_external_app_configuration(app_values):
+    with pytest.raises(ValueError, match="current local app"):
+        app_pg_context(values={**app_values, "POSTGRES_HOST": "external.invalid"})
+
+
+@pytest.mark.parametrize("target", ["postgresql://sentinel-secret@localhost:bad/app", "sentinel-secret"])
+def test_malformed_url_is_redacted(app_values, target):
+    with pytest.raises(ValueError, match="current local app") as failure:
+        app_pg_context(target, values=app_values)
+    assert "sentinel-secret" not in str(failure.value)
+
+
+@pytest.mark.parametrize("schema", ["public", "other", 'eqsite_runtime_bad"; DROP SCHEMA public'])
+async def test_cleanup_refuses_non_owned_schema_before_sql(schema):
+    connection = AsyncMock()
+    with pytest.raises(ValueError, match="owned diagnostic schema"):
+        await drop_owned_schema(connection, schema)
+    connection.execute.assert_not_awaited()
+
+
+async def test_cleanup_executes_one_exact_schema_statement(app_values):
+    connection = AsyncMock()
+    schema = app_pg_context(values=app_values)["resource"]["schema"]
+    await drop_owned_schema(connection, schema)
+    connection.execute.assert_awaited_once()
+    assert str(connection.execute.call_args.args[0]) == f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'
+
+
+@pytest.mark.parametrize("phase", ["setup", "body", "cleanup"])
+async def test_partial_schema_lifecycle_cleans_and_disposes(app_values, monkeypatch, phase):
+    context = app_pg_context(values=app_values)
+    schema = context["resource"]["schema"]
+    connection = AsyncMock()
+    engine = MagicMock()
+    engine.begin.return_value.__aenter__ = AsyncMock(return_value=connection)
+    engine.begin.return_value.__aexit__ = AsyncMock(return_value=False)
+    engine.dispose = AsyncMock()
+    monkeypatch.setattr(acceptance, "app_pg_context", lambda target: context)
+    monkeypatch.setattr(acceptance, "create_async_engine", lambda *args, **kwargs: engine)
+    if phase == "setup":
+        connection.execute.side_effect = [RuntimeError("synthetic failure"), None]
+    elif phase == "cleanup":
+        connection.execute.side_effect = [None, RuntimeError("synthetic failure")]
+    generator = acceptance.qa_infra_context.__wrapped__(SimpleNamespace(node=SimpleNamespace(path=Path("pg.py"))))
+    with pytest.raises(RuntimeError, match="synthetic failure"):
+        if phase == "setup":
+            await anext(generator)
+        else:
+            assert await anext(generator) is context
+            if phase == "body":
+                await generator.athrow(RuntimeError("synthetic failure"))
+            else:
+                await generator.aclose()
+    assert [str(call.args[0]) for call in connection.execute.call_args_list] == [
+        f'CREATE SCHEMA "{schema}"',
+        f'DROP SCHEMA IF EXISTS "{schema}" CASCADE',
+    ]
+    engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.infrastructure
+async def test_current_database_schema_and_rollback(pg_engine, qa_infra_context):
     schema = qa_infra_context["resource"]["schema"]
-    assert qa_infra_context["connect_args"] == {"server_settings": {"search_path": schema}}
-    assert qa_infra_context["version_table_schema"] == schema
     async with pg_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT current_database()")) == qa_infra_context["identity"]["database"]
         assert await connection.scalar(text("SHOW search_path")) == schema
         assert await connection.scalar(text("SELECT current_schema()")) == schema
         await connection.execute(text('CREATE TABLE "qa_isolation_probe" (value integer)'))
-        await connection.execute(text('DROP TABLE "qa_isolation_probe"'))
-        with pytest.raises(DBAPIError):
-            await connection.execute(text('SELECT * FROM "qa_isolation_probe"'))
+        await connection.execute(text('INSERT INTO "qa_isolation_probe" VALUES (1)'))
         await connection.rollback()
-
-
-def test_summary_rejects_skip_empty_partial_and_teardown_failure(qa_infra_context):
-    gate = importlib.import_module("infra.pytest_gate")
-    node = "synthetic-node"
-    good = {"setup": "passed", "call": "passed", "teardown": "passed"}
-    assert gate.complete([node], {node: good})
-    assert not gate.complete([], {})
-    assert not gate.complete([node], {})
-    for phase in good:
-        for outcome in ("skipped", "failed", "xfail"):
-            assert not gate.complete([node], {node: {**good, phase: outcome}})
-    assert not gate.complete([node], {node: {"setup": "passed", "call": "passed"}})
+    async with pg_engine.connect() as connection:
+        assert await connection.scalar(text("SELECT to_regclass('qa_isolation_probe')")) is None

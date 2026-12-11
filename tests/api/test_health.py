@@ -13,7 +13,7 @@ from settings import Settings
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer caller", "Cookie": "session=foreign"}])
-@pytest.mark.parametrize("path", ["/health", "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+@pytest.mark.parametrize("path", ["/health", "/metrics", "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
 def test_health_and_docs(path, headers) -> None:
     response = TestClient(app).get(path, headers=headers)
     assert response.status_code == 200
@@ -28,6 +28,8 @@ def test_health_and_docs(path, headers) -> None:
         ("post", "/api/auth/register"),
         ("post", "/health"),
         ("get", "/health/"),
+        ("post", "/metrics"),
+        ("get", "/metrics/"),
         ("get", "/api/metrica/counters/"),
         ("delete", "/api/metrica/counters"),
     ],

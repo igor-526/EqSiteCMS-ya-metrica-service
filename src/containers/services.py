@@ -2,6 +2,7 @@ from typing import Any
 
 from dependency_injector import containers, providers
 
+from clients.runtime_metrics import wrap_task_repository_for_checkpoints
 from core.services import (
     DateRangeResolver,
     EncryptionService,
@@ -65,11 +66,17 @@ class ServicesContainer(containers.DeclarativeContainer):
     parse_job_factory = providers.Factory(
         ParseJobFactory, yandex_client=clients_container.yandex_service_client, encryption=encryption_service
     )
+    worker_progress_recorder: providers.Object[Any] = providers.Object(None)
+    checkpoint_task_repository = providers.Callable(
+        wrap_task_repository_for_checkpoints,
+        repositories_container.task_repository,
+        worker_progress_recorder,
+    )
     stat_ingestion_service = providers.Factory(
         StatIngestionService,
         stat_client=clients_container.stat_client,
         seo_client=clients_container.seo_service_client,
-        task_repository=repositories_container.task_repository,
+        task_repository=checkpoint_task_repository,
         pages_repository=repositories_container.pages_repository,
         search_queries_repository=repositories_container.search_queries_repository,
         transaction=repositories_container.session,
@@ -94,6 +101,7 @@ class ServicesContainer(containers.DeclarativeContainer):
         ingestion=stat_ingestion_service,
         retry_policy=retry_policy,
         lease_seconds=settings_container.app_settings.provided.task_lease_seconds,
+        progress_recorder=worker_progress_recorder,
     )
     parse_enqueue_service = providers.Factory(
         ParseEnqueueService,

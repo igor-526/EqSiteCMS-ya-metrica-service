@@ -1,4 +1,6 @@
 import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from uuid import UUID
 
 from core.entities import ParseTask
@@ -9,6 +11,12 @@ from core.protocols.repositories.metrica_parse import ParseTaskRepositoryProtoco
 from core.services.parse_enqueue_service import ParseTransactionProtocol
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DispatchCursor:
+    recovery_after: UUID | None = None
+    queued_after: UUID | None = None
 
 
 class ParseDispatchService:
@@ -35,29 +43,87 @@ class ParseDispatchService:
             return None
         return binding.lifecycle()
 
-    async def collect_ready_accounts(self) -> list[UUID]:
+    async def _sample_tenants(
+        self,
+        fetch: Callable[[int, UUID | None], Awaitable[list[UUID]]],
+        *,
+        limit: int,
+        after: UUID | None,
+        ensure_active: Callable[[], None],
+    ) -> tuple[list[UUID], UUID | None]:
+        ensure_active()
         async with self._transaction.begin():
-            recovery_tenants = await self._tasks.list_recovery_tenants()
+            first = list(await fetch(limit, after))[:limit]
+        tenants = list(first)
+        if after is not None and len(tenants) < limit:
+            remaining = limit - len(tenants)
+            ensure_active()
+            async with self._transaction.begin():
+                wrapped = list(await fetch(remaining, None))[:remaining]
+            seen = set(tenants)
+            for tenant in wrapped:
+                if tenant not in seen and tenant <= after:
+                    tenants.append(tenant)
+                    seen.add(tenant)
+            next_after = wrapped[-1] if wrapped and wrapped[-1] <= after and len(wrapped) == remaining else None
+            return tenants, next_after
+        next_after = tenants[-1] if len(tenants) == limit else None
+        return tenants, next_after
+
+    async def collect_ready_accounts(
+        self,
+        *,
+        limit: int = 100,
+        ensure_active: Callable[[], None] = lambda: None,
+        cursor: DispatchCursor | None = None,
+    ) -> list[UUID]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid dispatch limit")
+        state = cursor if cursor is not None else DispatchCursor()
+        recovery_tenants, recovery_next = await self._sample_tenants(
+            lambda batch_limit, after: self._tasks.list_recovery_tenants(limit=batch_limit, after_equestrian_id=after),
+            limit=limit,
+            after=state.recovery_after,
+            ensure_active=ensure_active,
+        )
         for tenant in recovery_tenants:
+            ensure_active()
             lifecycle = await self.lifecycle_for_tenant(tenant)
             if lifecycle is None:
                 continue  # fail closed; never recover using invented lifecycle
+            ensure_active()
             async with self._transaction.begin():
                 await self._tasks.reap_expired_leases(equestrian_id=tenant, lifecycle=lifecycle)
-        async with self._transaction.begin():
-            tenants = await self._tasks.list_queued_tenants()
+        state.recovery_after = recovery_next
+        tenants, queued_next = await self._sample_tenants(
+            lambda batch_limit, after: self._tasks.list_queued_tenants(
+                limit=batch_limit, after_equestrian_id=after, ready_only=True
+            ),
+            limit=limit,
+            after=state.queued_after,
+            ensure_active=ensure_active,
+        )
         accounts: set[UUID] = set()
-        for tenant in tenants:
+        stopped_at: UUID | None = None
+        for index, tenant in enumerate(tenants):
+            remaining = limit - len(accounts)
+            ensure_active()
             lifecycle = await self.lifecycle_for_tenant(tenant)
             if lifecycle is None:
                 continue
+            ensure_active()
             async with self._transaction.begin():
-                accounts.update(
-                    await self._tasks.list_dispatchable_accounts(
-                        equestrian_id=tenant,
-                        lifecycle=lifecycle,
-                    )
+                found = await self._tasks.list_dispatchable_accounts(
+                    equestrian_id=tenant,
+                    lifecycle=lifecycle,
+                    limit=remaining,
                 )
+            for account in found[:remaining]:
+                accounts.add(account)
+            if len(accounts) >= limit and index + 1 < len(tenants):
+                stopped_at = tenant
+                break
+        state.queued_after = stopped_at if stopped_at is not None else queued_next
         return sorted(accounts)
 
     async def claim_next_for_account(

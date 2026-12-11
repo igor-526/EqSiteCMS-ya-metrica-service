@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +13,7 @@ from core.entities.metrica_maintenance import WorkKind
 from core.services.maintenance_dispatch_service import MaintenanceDispatchService
 from repositories.metrica_maintenance_dispatch_repository import MaintenanceDispatchRepository
 from workers import maintenance_runtime as runtime
+from workers.dispatch_guard import DispatchOwnershipLost
 from workers.dispatcher import CeleryMaintenanceDispatcher
 from workers.tasks import metrica_maintenance as tasks
 
@@ -20,6 +21,13 @@ from workers.tasks import metrica_maintenance as tasks
 @pytest.fixture
 def graph(monkeypatch):
     active = []
+
+    async def guard(app, kind, operation):
+        assert kind in {"dispatch_maintenance", "replay_intents"}
+        await operation(lambda: None)
+        return True
+
+    monkeypatch.setattr(tasks, "run_periodic_dispatch", guard)
 
     @asynccontextmanager
     async def session():
@@ -33,6 +41,8 @@ def graph(monkeypatch):
     dispatch = SimpleNamespace(dispatch_ready=AsyncMock())
     replay = SimpleNamespace(replay_ready=AsyncMock())
     service = SimpleNamespace(
+        providers={},
+        reset_override=MagicMock(),
         cleanup_worker_service=lambda: worker,
         merge_worker_service=lambda: None,
         maintenance_dispatch_service=lambda: dispatch,
@@ -67,12 +77,13 @@ def test_merge_not_stub_success_but_supports_real_handler(graph):
     worker.tick.assert_awaited_once()
 
 
-def test_periodic_dispatch_and_deferred_replay_limits(graph):
+def test_periodic_dispatch_and_deferred_replay_limits(graph, monkeypatch):
     _, dispatch, replay, _, _, active = graph
+    monkeypatch.setattr(tasks.settings, "maintenance_dispatch_limit", 37)
     tasks.dispatch_maintenance.run()
     tasks.replay_intents.run()
-    dispatch.dispatch_ready.assert_awaited_once_with(limit=100)
-    replay.replay_ready.assert_awaited_once_with(limit=100)
+    dispatch.dispatch_ready.assert_awaited_once_with(limit=37, ensure_active=ANY)
+    replay.replay_ready.assert_awaited_once_with(limit=37, ensure_active=ANY)
     assert not active
 
 
@@ -275,7 +286,11 @@ async def test_relay_loop_owns_fresh_sessions_claim_owners_and_retries_via_super
     def factory(session):
         relay = SimpleNamespace(relay_once=AsyncMock(return_value=False))
         graph = SimpleNamespace(
-            maintenance_result_publisher=MagicMock(), maintenance_result_relay=lambda: relay, relay=relay
+            maintenance_result_publisher=MagicMock(),
+            maintenance_result_relay=lambda: relay,
+            relay=relay,
+            providers={},
+            reset_override=MagicMock(),
         )
         graphs.append(graph)
         return graph
@@ -324,3 +339,64 @@ async def test_dispatch_rejects_unbounded_discovery(limit):
     service = MaintenanceDispatchService(repository=MagicMock(), transaction=MagicMock(), dispatcher=MagicMock())
     with pytest.raises(ValueError):
         await service.dispatch_ready(limit=limit)
+
+
+@pytest.mark.parametrize("cleanup_count,expected_merge_limit", [(3, None), (2, 1), (0, 3)])
+async def test_maintenance_dispatch_shares_cycle_budget_preserving_cleanup_priority(
+    cleanup_count, expected_merge_limit
+):
+    @asynccontextmanager
+    async def begin():
+        yield
+
+    cleanup_tenants = [uuid4() for _ in range(cleanup_count)]
+    merge_tenants = [uuid4() for _ in range(expected_merge_limit or 0)]
+
+    async def ready(*, kind, limit):
+        return cleanup_tenants[:limit] if kind == WorkKind.CLEANUP else merge_tenants[:limit]
+
+    repository = SimpleNamespace(ready_tenants=AsyncMock(side_effect=ready))
+    dispatcher = SimpleNamespace(dispatch_maintenance=AsyncMock())
+    service = MaintenanceDispatchService(
+        repository=repository,
+        transaction=SimpleNamespace(begin=begin),
+        dispatcher=dispatcher,
+        merge_available=True,
+    )
+    sent = await service.dispatch_ready(limit=3)
+    assert sent == 3
+    assert dispatcher.dispatch_maintenance.await_count == 3
+    if expected_merge_limit is None:
+        repository.ready_tenants.assert_awaited_once_with(kind=WorkKind.CLEANUP, limit=3)
+    else:
+        assert [c.kwargs for c in repository.ready_tenants.await_args_list] == [
+            {"kind": WorkKind.CLEANUP, "limit": 3},
+            {"kind": WorkKind.MERGE, "limit": expected_merge_limit},
+        ]
+
+
+async def test_maintenance_dispatch_stops_immediately_on_ownership_loss():
+    @asynccontextmanager
+    async def begin():
+        yield
+
+    tenants = [uuid4(), uuid4()]
+    repository = SimpleNamespace(ready_tenants=AsyncMock(return_value=tenants))
+    dispatcher = SimpleNamespace(dispatch_maintenance=AsyncMock())
+    calls = 0
+
+    def ensure_active():
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise DispatchOwnershipLost("Periodic dispatch ownership lost")
+
+    service = MaintenanceDispatchService(
+        repository=repository,
+        transaction=SimpleNamespace(begin=begin),
+        dispatcher=dispatcher,
+        merge_available=True,
+    )
+    with pytest.raises(DispatchOwnershipLost):
+        await service.dispatch_ready(limit=10, ensure_active=ensure_active)
+    assert dispatcher.dispatch_maintenance.await_count == 1

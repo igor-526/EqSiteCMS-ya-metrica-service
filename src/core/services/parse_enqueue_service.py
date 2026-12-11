@@ -93,6 +93,7 @@ class ParseEnqueueService:
             raise YandexIntegrationUnavailableError()
         lifecycle = binding.lifecycle()
         missing_binding = False
+        non_admitted_decision: IntentAdmission | None = None
         result = None
         async with self._transaction.begin():
             if not replay:
@@ -105,8 +106,8 @@ class ParseEnqueueService:
             if decision == IntentAdmission.MISSING_BINDING:
                 missing_binding = True
             elif decision != IntentAdmission.READY:
-                return None  # commits durable wait before ACK, also with counter=null
-            if not missing_binding:
+                non_admitted_decision = decision  # commits durable wait/terminal state before ACK
+            if not missing_binding and non_admitted_decision is None:
                 assert counter is not None
                 last_dates = {}
                 if data.date_from is None and data.date_to is None:
@@ -139,31 +140,66 @@ class ParseEnqueueService:
                 ]
                 decision = await self._intents.consume_intent(intent, lifecycle=lifecycle, run=run, tasks=tasks)
                 if decision != IntentAdmission.ADMITTED:
-                    return None
-                result = ParseEnqueueOutDto(
-                    run_id=run.id,
-                    equestrian_id=data.equestrian_id,
-                    **resolved.model_dump(),
-                    tasks=[ParseTaskOutDto.model_validate(task.model_dump()) for task in tasks],
-                )
+                    non_admitted_decision = decision
+                else:
+                    result = ParseEnqueueOutDto(
+                        run_id=run.id,
+                        equestrian_id=data.equestrian_id,
+                        **resolved.model_dump(),
+                        tasks=[ParseTaskOutDto.model_validate(task.model_dump()) for task in tasks],
+                    )
         if missing_binding:
             # Preserve terminal missing-binding state before the consumer ACKs it.
+            logger.warning(
+                "Parse intent skipped: outcome=skipped decision=missing_binding job_id=%s equestrian_id=%s replay=%s",
+                intent.job_id,
+                data.equestrian_id,
+                replay,
+            )
             raise MetricaBindingMissingError()
-        assert result is not None and counter is not None
+        if result is None:
+            decision_value = non_admitted_decision.value if non_admitted_decision is not None else "deferred"
+            outcome = "waiting" if non_admitted_decision == IntentAdmission.DEFERRED else "skipped"
+            logger.info(
+                "Parse intent %s: outcome=%s decision=%s job_id=%s equestrian_id=%s replay=%s",
+                outcome,
+                outcome,
+                decision_value,
+                intent.job_id,
+                data.equestrian_id,
+                replay,
+            )
+            return None
+        assert counter is not None
+        task_ids = ",".join(str(task.id) for task in result.tasks)
         if result.clamped:
             logger.warning(
-                "Parse dates clamped: equestrian_id=%s original=%s..%s resolved=%s",
+                "Parse dates clamped: job_id=%s run_id=%s equestrian_id=%s original=%s..%s resolved=%s",
+                intent.job_id,
+                result.run_id,
                 data.equestrian_id,
                 data.date_from,
                 data.date_to,
                 result.ranges,
             )
         logger.info(
-            "Parse enqueued: run_id=%s equestrian_id=%s tasks=%s", result.run_id, data.equestrian_id, len(result.tasks)
+            "Parse enqueued: outcome=enqueued job_id=%s run_id=%s equestrian_id=%s tasks=%s task_ids=%s replay=%s",
+            intent.job_id,
+            result.run_id,
+            data.equestrian_id,
+            len(result.tasks),
+            task_ids,
+            replay,
         )
         try:
             await self._dispatcher.dispatch_account(counter.yandex_account_id)
         except Exception:
             # Do not render broker exception text/tracebacks: they may contain credentials.
-            logger.warning("Parse dispatch failed after commit: run_id=%s", result.run_id)
+            logger.warning(
+                "Parse dispatch failed after commit: outcome=waiting job_id=%s run_id=%s equestrian_id=%s task_ids=%s",
+                intent.job_id,
+                result.run_id,
+                data.equestrian_id,
+                task_ids,
+            )
         return result

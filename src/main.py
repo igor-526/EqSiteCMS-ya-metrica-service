@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from weakref import WeakKeyDictionary
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
@@ -11,6 +12,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from api import metrica_tasks_router, page_stats_router, yandex_metrica, yandex_metrica_router
 from api.metrica_tasks import InvalidMetricaTaskSelector
+from api.runtime_health import router as runtime_health_router
 from api.search_query_stats import router as search_query_stats_router
 from clients.nats.client import NatsJetstreamClient
 from clients.nats.consumers.parse_run import ParseRunConsumer
@@ -18,18 +20,22 @@ from clients.nats.maintenance_result_publisher import MaintenanceResultPublisher
 from containers import services_container
 from containers.application import (
     create_maintenance_consumers,
+    create_runtime_health_service,
+    create_runtime_metrics_service,
     maintenance_nats_client_provider,
     nats_client_provider,
     parse_run_consumer_provider,
     settings_container,
 )
 from core.exceptions import AppError
+from core.protocols.runtime_health import ApiNatsTelemetrySnapshot
 from settings import settings
 from utils.configure_sentry import configure_sentry
 from utils.database import close_database
 from workers.maintenance_runtime import relay_results, supervise_maintenance
 
 configure_sentry()
+_NATS_ERROR_COUNTS: WeakKeyDictionary[object, int] = WeakKeyDictionary()
 
 
 async def supervise_nats(client: NatsJetstreamClient, consumer: ParseRunConsumer) -> None:
@@ -48,21 +54,25 @@ async def supervise_nats(client: NatsJetstreamClient, consumer: ParseRunConsumer
             logger.error("NATS consumer configuration rejected; supervisor stopped")
             return
         except Exception as error:
+            _NATS_ERROR_COUNTS[client.error_policy] = _NATS_ERROR_COUNTS.get(client.error_policy, 0) + 1
             await client.error_policy.on_error(error)
         finally:
             try:
                 await consumer.stop()
             finally:
-                await client.close()
+                try:
+                    await client.close()
+                except Exception:
+                    logger.warning("NATS transport already unavailable")
         await asyncio.sleep(backoff)
         backoff = min(backoff * 2, 30.0)
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    task = asyncio.create_task(
-        supervise_nats(nats_client_provider(), parse_run_consumer_provider()), name="metrica-nats-supervisor"
-    )
+async def lifespan(application: FastAPI):
+    parse_client = nats_client_provider()
+    parse_consumer = parse_run_consumer_provider()
+    task = asyncio.create_task(supervise_nats(parse_client, parse_consumer), name="metrica-nats-supervisor")
     maintenance_task = None
     if settings.maintenance_runtime_enabled:
         client = maintenance_nats_client_provider()
@@ -77,9 +87,36 @@ async def lifespan(_: FastAPI):
             ),
             name="metrica-maintenance-supervisor",
         )
+
+    def consumer_ready() -> bool:
+        if task.done() or not parse_client.is_connected or not parse_consumer.is_running:
+            return False
+        return maintenance_task is None or (
+            not maintenance_task.done() and client.is_connected and all(consumer.is_running for consumer in consumers)
+        )
+
+    def nats_telemetry() -> ApiNatsTelemetrySnapshot:
+        parse_policy = getattr(parse_client, "error_policy", None)
+        parse_total = _NATS_ERROR_COUNTS.get(parse_policy, 0) if parse_policy is not None else 0
+        parse_errors = max(parse_total, int(getattr(parse_policy, "consecutive_failures", 0)))
+        maintenance_errors: int | None = None
+        if maintenance_task is not None:
+            maint_policy = getattr(client, "error_policy", None)
+            maint_total = _NATS_ERROR_COUNTS.get(maint_policy, 0) if maint_policy is not None else 0
+            maintenance_errors = max(maint_total, int(getattr(maint_policy, "consecutive_failures", 0)))
+        return ApiNatsTelemetrySnapshot(
+            source_up=True,
+            parse_reconnect_errors=parse_errors,
+            maintenance_reconnect_errors=maintenance_errors,
+        )
+
     try:
+        application.state.runtime_health = create_runtime_health_service(consumer_ready)
+        application.state.runtime_metrics = create_runtime_metrics_service(nats_telemetry)
         yield
     finally:
+        application.state.runtime_health = None
+        application.state.runtime_metrics = None
         if maintenance_task is not None:
             maintenance_task.cancel()
             await asyncio.gather(maintenance_task, return_exceptions=True)
@@ -138,6 +175,7 @@ router.include_router(page_stats_router, prefix="/metrica", tags=["Yandex Metric
 router.include_router(search_query_stats_router, prefix="/metrica", tags=["Yandex Metrica"])
 router.include_router(metrica_tasks_router, prefix="/metrica", tags=["Yandex Metrica"])
 app.include_router(router)
+app.include_router(runtime_health_router)
 
 
 @app.get("/health", tags=["Health"])

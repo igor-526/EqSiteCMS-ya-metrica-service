@@ -1,6 +1,7 @@
 """Durable discovery, then disposable signals outside the storage transaction."""
 
 import logging
+from collections.abc import Callable
 from typing import Protocol
 from uuid import UUID
 
@@ -38,15 +39,21 @@ class MaintenanceDispatchService:
         self._dispatcher = dispatcher
         self._merge_available = merge_available
 
-    async def dispatch_ready(self, *, limit: int = 100) -> int:
+    async def dispatch_ready(self, *, limit: int = 100, ensure_active: Callable[[], None] = lambda: None) -> int:
         if not 1 <= limit <= 1000:
             raise ValueError("Invalid dispatch limit")
         kinds = [WorkKind.CLEANUP, WorkKind.MERGE] if self._merge_available else [WorkKind.CLEANUP]
+        remaining = limit
         sent = 0
         for kind in kinds:
+            if remaining <= 0:
+                break
+            ensure_active()
             async with self._transaction.begin():
-                tenants = await self._repository.ready_tenants(kind=kind, limit=limit)
-            for tenant in tenants:
+                tenants = await self._repository.ready_tenants(kind=kind, limit=remaining)
+            for tenant in tenants[:remaining]:
+                ensure_active()
+                remaining -= 1
                 try:
                     await self._dispatcher.dispatch_maintenance(tenant, kind=kind)
                     sent += 1

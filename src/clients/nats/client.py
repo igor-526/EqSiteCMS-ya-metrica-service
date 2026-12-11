@@ -120,6 +120,8 @@ class NatsJetstreamClient:
     async def connect(self) -> None:
         if self.is_connected:
             return
+        if self._connection is not None:
+            await self.close()
         self._connection = NATS()
         await self._connection.connect(
             servers=self._settings.nats_servers,
@@ -142,7 +144,7 @@ class NatsJetstreamClient:
             if connection is not None and not connection.is_closed:
                 try:
                     await connection.drain()
-                except TimeoutError, nats.errors.Error:
+                except TimeoutError, nats.errors.Error, OSError:
                     logger.warning("NATS drain unavailable; closing connection")
                 finally:
                     await connection.close()

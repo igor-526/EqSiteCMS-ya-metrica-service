@@ -309,3 +309,84 @@ async def test_retry_lifecycle_outage_leaves_running_for_expiry_recovery(env):
     assert not (await run(env)).has_more
     env.tasks.schedule_retry.assert_not_awaited()
     env.tasks.mark_failed.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "mode,expected_outcome",
+    [
+        ("completed", "outcome=completed"),
+        ("waiting", "outcome=waiting"),
+        ("failed", "outcome=failed"),
+        ("skipped", "outcome=skipped"),
+        ("retry_deferred", "outcome=waiting"),
+    ],
+)
+async def test_dc03_dc04_runner_correlation_logs_and_no_secrets(env, caplog, mode, expected_outcome):
+    job_id = uuid4()
+    env.tasks.get_run_job_id = AsyncMock(return_value=job_id)
+    peer_url = "https://api-metrika.yandex.net/stat/v1/data?oauth=TOKEN_SECRET"
+    if mode == "waiting":
+        env.ingestion.ingest.side_effect = YandexClientException(503, peer_url, "TOKEN_SECRET", category="http")
+    elif mode == "failed":
+        env.ingestion.ingest.side_effect = YandexClientException(403, peer_url, "TOKEN_SECRET", category="http")
+    elif mode == "skipped":
+        env.ingestion.ingest.side_effect = LeaseLostError()
+    elif mode == "retry_deferred":
+        env.ingestion.ingest.side_effect = TimeoutError(f"{peer_url} {env.task.yandex_account_id}")
+        env.dispatch.lifecycle_for_tenant.return_value = None
+
+    with caplog.at_level(logging.INFO):
+        await run(env)
+
+    assert f"job_id={job_id}" in caplog.text
+    assert f"run_id={env.task.run_id}" in caplog.text
+    assert f"task_id={env.task.id}" in caplog.text
+    assert expected_outcome in caplog.text
+    for forbidden in (
+        str(env.task.yandex_account_id),
+        "TOKEN_SECRET",
+        peer_url,
+        "Traceback",
+    ):
+        assert forbidden not in caplog.text
+
+
+async def test_dc03_runner_job_id_lookup_failure_does_not_fail_task(env, caplog):
+    env.tasks.get_run_job_id = AsyncMock(side_effect=RuntimeError("db lookup secret"))
+    with caplog.at_level(logging.INFO):
+        result = await run(env)
+    assert result.has_more
+    assert "outcome=completed" in caplog.text
+    assert "job_id=None" in caplog.text
+    assert "db lookup secret" not in caplog.text
+
+
+async def test_runner_records_lease_checkpoint_completion_and_ignores_recorder_errors(env):
+    recorded = []
+
+    class Recorder:
+        def record_progress(self, *, kind, task_kind, active_task, lease_seconds=None):
+            recorded.append((kind, task_kind, active_task, lease_seconds))
+            if kind == "checkpoint":
+                raise RuntimeError("redis-telemetry-outage")
+
+    runner = TaskRunner(
+        task_repository=env.tasks,
+        dispatch_service=env.dispatch,
+        pages_repository=env.pages,
+        search_queries_repository=env.search,
+        transaction=env.runner._transaction,
+        job_factory=env.factory,
+        ingestion=env.ingestion,
+        retry_policy=RetryPolicy(),
+        lease_seconds=600,
+        clock=env.runner._clock,
+        progress_recorder=Recorder(),
+    )
+    result = await runner.run_next_for_account(env.task.yandex_account_id, locked_by="worker")
+    assert result.has_more
+    assert recorded == [
+        ("lease", "parse", True, 600),
+        ("checkpoint", "parse", True, 600),
+        ("completion", "parse", False, None),
+    ]

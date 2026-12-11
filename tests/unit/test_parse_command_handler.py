@@ -102,3 +102,87 @@ async def test_term_invalid_command_without_enqueue(payload, subject, caplog):
     assert "rejected" in caplog.text
     assert "SECRET" not in caplog.text + str(raised.value)
     assert not any(record.exc_info for record in caplog.records)
+
+
+async def test_dc03_dc04_handler_distinguishes_waiting_and_correlates_run_tasks_without_secrets(caplog):
+    from uuid import uuid4
+
+    from core.entities.metrica_parse import DateMode, ParseKind
+    from core.schemas.parse import DateRange, ParseEnqueueOutDto, ParseTaskOutDto
+
+    body = command_payload()
+    command = ParseCommand.model_validate(body)
+    run_id = uuid4()
+    task_id = uuid4()
+    account_id = uuid4()
+    peer_url = "https://yandex-service.internal/api/service/metrica/binding"
+
+    service = AsyncMock()
+    service.enqueue.return_value = ParseEnqueueOutDto(
+        run_id=run_id,
+        equestrian_id=command.equestrian_id,
+        date_mode=DateMode.AUTO,
+        clamped=False,
+        ranges={ParseKind.PAGES: DateRange(date_from=date(2026, 10, 21), date_to=date(2026, 10, 25))},
+        tasks=[
+            ParseTaskOutDto(
+                id=task_id,
+                kind=ParseKind.PAGES,
+                sequence=0,
+                date_from=date(2026, 10, 21),
+                date_to=date(2026, 10, 25),
+            )
+        ],
+    )
+    with caplog.at_level(logging.INFO):
+        assert (
+            await ParseRunHandler(service=service).handle(
+                payload=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer TOKEN_SECRET", "X-Peer-Url": peer_url, "X-Account": str(account_id)},
+                subject=PARSE_RUN_SUBJECT,
+            )
+            is None
+        )
+    assert "outcome=enqueued" in caplog.text
+    assert f"job_id={command.job_id}" in caplog.text
+    assert f"run_id={run_id}" in caplog.text
+    assert f"task_ids={task_id}" in caplog.text
+    for forbidden in (str(account_id), "TOKEN_SECRET", peer_url, '"window"', '"params"'):
+        assert forbidden not in caplog.text
+
+    caplog.clear()
+    service.enqueue.return_value = None
+    with caplog.at_level(logging.INFO):
+        assert (
+            await ParseRunHandler(service=service).handle(
+                payload=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer TOKEN_SECRET", "X-Peer-Url": peer_url},
+                subject=PARSE_RUN_SUBJECT,
+            )
+            is None
+        )
+    assert "outcome=waiting" in caplog.text
+    assert "outcome=enqueued" not in caplog.text
+    assert f"job_id={command.job_id}" in caplog.text
+    assert "run_id=None" in caplog.text
+    assert "task_ids=None" in caplog.text
+    for forbidden in (str(account_id), "TOKEN_SECRET", peer_url, '"window"', '"params"'):
+        assert forbidden not in caplog.text
+
+
+async def test_dc04_retry_error_excludes_account_token_url_and_payload(caplog):
+    from uuid import uuid4
+
+    body = command_payload()
+    command = ParseCommand.model_validate(body)
+    account_id = uuid4()
+    peer_url = "https://yandex-service.internal/secret"
+    service = AsyncMock()
+    service.enqueue.side_effect = RuntimeError(f"failed {account_id} Bearer SECRET {peer_url}")
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(RuntimeError):
+            await ParseRunHandler(service=service).handle(payload=json.dumps(body).encode())
+    assert "outcome=retry" in caplog.text
+    assert f"job_id={command.job_id}" in caplog.text
+    for forbidden in (str(account_id), "SECRET", peer_url, '"window"', '"params"'):
+        assert forbidden not in caplog.text

@@ -49,6 +49,8 @@ class ParseRunConsumer:
     async def start(self) -> None:
         if self.is_running:
             return
+        if self._task is not None or self._subscription is not None:
+            await self.stop()
         self._subscription = await self._client.jetstream.pull_subscribe(
             subject=self._subject,
             durable=self._durable,
@@ -97,9 +99,10 @@ class ParseRunConsumer:
         try:
             await self._handler.handle(payload=message.data, headers=message.headers, subject=message.subject)
         except PermanentCommandError:
+            logger.warning("NATS parse delivery terminated: action=term")
             await message.term()
         except Exception:
-            logger.warning("NATS parse delivery failed; retry requested")
+            logger.warning("NATS parse delivery failed; retry requested: action=nak")
             await message.nak()
         else:
             await message.ack()

@@ -26,7 +26,14 @@ class ParseRunRepositoryProtocol(Protocol):
 
 
 class ParseTaskRepositoryProtocol(Protocol):
-    async def list_queued_tenants(self, account_id: UUID | None = None) -> list[UUID]: ...
+    async def list_queued_tenants(
+        self,
+        account_id: UUID | None = None,
+        *,
+        limit: int = 100,
+        after_equestrian_id: UUID | None = None,
+        ready_only: bool = False,
+    ) -> list[UUID]: ...
 
     async def cancel_queued_before_cleanup(self, equestrian_id: UUID, *, cleanup_seq: int) -> int: ...
 
@@ -40,7 +47,11 @@ class ParseTaskRepositoryProtocol(Protocol):
         lease_seconds: int,
     ) -> ParseTask | None: ...
 
-    async def list_dispatchable_accounts(self, *, equestrian_id: UUID, lifecycle: BindingLifecycle) -> list[UUID]: ...
+    async def list_dispatchable_accounts(
+        self, *, equestrian_id: UUID, lifecycle: BindingLifecycle, limit: int = 100
+    ) -> list[UUID]: ...
+
+    async def get_run_job_id(self, run_id: UUID) -> UUID | None: ...
 
     async def assert_writable(self, task_id: UUID, *, locked_by: str) -> None:
         """Lock tenant/account/task until commit; allow only the current live attempt.
@@ -89,7 +100,9 @@ class ParseTaskRepositoryProtocol(Protocol):
         error_status: int | None = None,
     ) -> None: ...
 
-    async def list_recovery_tenants(self, *, limit: int = 100) -> list[UUID]: ...
+    async def list_recovery_tenants(
+        self, *, limit: int = 100, after_equestrian_id: UUID | None = None
+    ) -> list[UUID]: ...
 
     async def reap_expired_leases(
         self, *, equestrian_id: UUID | None = None, lifecycle: BindingLifecycle | None = None

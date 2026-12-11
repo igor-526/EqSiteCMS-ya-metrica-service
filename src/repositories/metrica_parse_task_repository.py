@@ -38,42 +38,45 @@ class ParseTaskRepository(MaintenanceGateRepository):
             self._no_running(self.table.c.yandex_account_id),
         )
 
-    async def list_queued_tenants(self, account_id: UUID | None = None) -> list[UUID]:
-        """Discovery only; includes delayed retries so cleanup cancels them immediately."""
-        stmt = (
-            select(self.table.c.equestrian_id)
-            .join(metrica_parse_runs, metrica_parse_runs.c.id == self.table.c.run_id)
-            .where(self.table.c.status == TaskStatus.QUEUED)
-        )
+    async def list_queued_tenants(
+        self,
+        account_id: UUID | None = None,
+        *,
+        limit: int = 100,
+        after_equestrian_id: UUID | None = None,
+        ready_only: bool = False,
+    ) -> list[UUID]:
+        """Bounded discovery; keyset continuation uses equestrian_id order."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid tenant discovery limit")
+        criteria = self._ready() if ready_only else (self.table.c.status == TaskStatus.QUEUED,)
+        stmt = select(self.table.c.equestrian_id).where(*criteria)
         if account_id is not None:
             stmt = stmt.where(self.table.c.yandex_account_id == account_id)
-        return list(
-            (
-                await self.session.execute(
-                    stmt.group_by(self.table.c.equestrian_id).order_by(
-                        func.min(metrica_parse_runs.c.created_at), self.table.c.equestrian_id
-                    )
-                )
-            ).scalars()
-        )
+        if after_equestrian_id is not None:
+            stmt = stmt.where(self.table.c.equestrian_id > after_equestrian_id)
+        if ready_only or after_equestrian_id is not None:
+            stmt = stmt.distinct().order_by(self.table.c.equestrian_id).limit(limit)
+        else:
+            stmt = (
+                stmt.join(metrica_parse_runs, metrica_parse_runs.c.id == self.table.c.run_id)
+                .group_by(self.table.c.equestrian_id)
+                .order_by(func.min(metrica_parse_runs.c.created_at), self.table.c.equestrian_id)
+                .limit(limit)
+            )
+        return list((await self.session.execute(stmt)).scalars())
 
-    async def list_recovery_tenants(self, *, limit: int = 100) -> list[UUID]:
+    async def list_recovery_tenants(self, *, limit: int = 100, after_equestrian_id: UUID | None = None) -> list[UUID]:
         if not 1 <= limit <= 1000:
             raise ValueError("Invalid recovery limit")
-        return list(
-            (
-                await self.session.execute(
-                    select(self.table.c.equestrian_id)
-                    .where(
-                        self.table.c.status == TaskStatus.RUNNING,
-                        or_(self.table.c.locked_until <= func.clock_timestamp(), self.table.c.locked_until.is_(None)),
-                    )
-                    .group_by(self.table.c.equestrian_id)
-                    .order_by(func.min(self.table.c.locked_until).nullsfirst(), self.table.c.equestrian_id)
-                    .limit(limit)
-                )
-            ).scalars()
+        stmt = select(self.table.c.equestrian_id).where(
+            self.table.c.status == TaskStatus.RUNNING,
+            or_(self.table.c.locked_until <= func.clock_timestamp(), self.table.c.locked_until.is_(None)),
         )
+        if after_equestrian_id is not None:
+            stmt = stmt.where(self.table.c.equestrian_id > after_equestrian_id)
+        stmt = stmt.distinct().order_by(self.table.c.equestrian_id).limit(limit)
+        return list((await self.session.execute(stmt)).scalars())
 
     def _retry_cancelled(self) -> Any:
         return or_(
@@ -190,7 +193,11 @@ class ParseTaskRepository(MaintenanceGateRepository):
             return None
         return ParseTask.model_validate(row) if row is not None else None
 
-    async def list_dispatchable_accounts(self, *, equestrian_id: UUID, lifecycle: BindingLifecycle) -> list[UUID]:
+    async def list_dispatchable_accounts(
+        self, *, equestrian_id: UUID, lifecycle: BindingLifecycle, limit: int = 100
+    ) -> list[UUID]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid dispatch limit")
         if not await self._prepare_parse(equestrian_id, lifecycle):
             return []
         return list(
@@ -199,11 +206,17 @@ class ParseTaskRepository(MaintenanceGateRepository):
                     select(self.table.c.yandex_account_id)
                     .where(*self._ready(), *self._snapshot_matches(equestrian_id, lifecycle))
                     .distinct()
+                    .order_by(self.table.c.yandex_account_id)
+                    .limit(limit)
                 )
             )
             .scalars()
             .all()
         )
+
+    async def get_run_job_id(self, run_id: UUID) -> UUID | None:
+        """Read-only correlation lookup for the durable job_id of a run."""
+        return await self.session.scalar(select(metrica_parse_runs.c.job_id).where(metrica_parse_runs.c.id == run_id))
 
     async def assert_writable(self, task_id: UUID, *, locked_by: str) -> None:
         # Discover immutable scope before locks; never take a task row lock before

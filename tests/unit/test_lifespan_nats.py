@@ -119,3 +119,106 @@ async def test_supervisor_backoff_is_capped(monkeypatch):
         await main.supervise_nats(client, consumer)
     assert delays == [1, 2, 4, 8, 16, 30, 30, 30]
     assert client.close.await_count == 8
+
+
+async def test_supervisor_close_failure_does_not_abort_retries_or_leak_tasks(monkeypatch):
+    client, consumer = fake_transport()
+    client.close.side_effect = [OSError("broken-socket"), None]
+    consumer.wait.side_effect = [RuntimeError("disconnect"), asyncio.CancelledError()]
+    sleep = AsyncMock()
+    monkeypatch.setattr(main.asyncio, "sleep", sleep)
+    tasks_before = len(asyncio.all_tasks())
+    with pytest.raises(asyncio.CancelledError):
+        await main.supervise_nats(client, consumer)
+    assert consumer.stop.await_count == 2
+    assert client.close.await_count == 2
+    sleep.assert_awaited_once_with(1.0)
+    assert len(asyncio.all_tasks()) == tasks_before
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_readiness_tracks_consumer_connection_and_supervisor_exit(monkeypatch, failure):
+    client, consumer = fake_transport()
+    client.is_connected = consumer.is_running = True
+    finish = asyncio.Event()
+    captured = []
+
+    async def supervise(*_):
+        await finish.wait()
+        if failure:
+            raise RuntimeError("supervisor-failed")
+
+    def health_factory(ready):
+        captured.append(ready)
+        return object()
+
+    monkeypatch.setattr(main.settings, "maintenance_runtime_enabled", False)
+    monkeypatch.setattr(main, "nats_client_provider", lambda: client)
+    monkeypatch.setattr(main, "parse_run_consumer_provider", lambda: consumer)
+    monkeypatch.setattr(main, "supervise_nats", supervise)
+    monkeypatch.setattr(main, "create_runtime_health_service", health_factory)
+    close = AsyncMock()
+    monkeypatch.setattr(main, "close_database", close)
+
+    async def run():
+        async with main.lifespan(main.app):
+            assert captured[0]()
+            client.is_connected = False
+            assert not captured[0]()
+            client.is_connected = True
+            consumer.is_running = False
+            assert not captured[0]()
+            consumer.is_running = True
+            finish.set()
+            await asyncio.sleep(0)
+            assert not captured[0]()
+
+    if failure:
+        with pytest.raises(RuntimeError, match="supervisor-failed"):
+            await run()
+    else:
+        await run()
+    assert main.app.state.runtime_health is None
+    close.assert_awaited_once()
+
+
+async def test_optional_maintenance_readiness_tracks_all_consumers_and_supervisor(monkeypatch):
+    client, consumer = fake_transport()
+    client.is_connected = consumer.is_running = True
+    maintenance_client, maintenance_consumer = fake_transport()
+    maintenance_client.is_connected = maintenance_consumer.is_running = True
+    finish = asyncio.Event()
+    captured = []
+
+    async def parse_supervisor(*_):
+        await asyncio.Event().wait()
+
+    async def maintenance_supervisor(*_):
+        await finish.wait()
+
+    def health_factory(ready):
+        captured.append(ready)
+        return object()
+
+    monkeypatch.setattr(main.settings, "maintenance_runtime_enabled", True)
+    monkeypatch.setattr(main, "nats_client_provider", lambda: client)
+    monkeypatch.setattr(main, "parse_run_consumer_provider", lambda: consumer)
+    monkeypatch.setattr(main, "maintenance_nats_client_provider", lambda: maintenance_client)
+    monkeypatch.setattr(main, "create_maintenance_consumers", lambda *_: [maintenance_consumer])
+    monkeypatch.setattr(main, "supervise_nats", parse_supervisor)
+    monkeypatch.setattr(main, "supervise_maintenance", maintenance_supervisor)
+    monkeypatch.setattr(main, "create_runtime_health_service", health_factory)
+    monkeypatch.setattr(main, "close_database", AsyncMock())
+    async with main.lifespan(main.app):
+        assert captured[0]()
+        maintenance_client.is_connected = False
+        assert not captured[0]()
+        maintenance_client.is_connected = True
+        maintenance_consumer.is_running = False
+        assert not captured[0]()
+        maintenance_consumer.is_running = True
+        assert captured[0]()
+        finish.set()
+        await asyncio.sleep(0)
+        assert not captured[0]()
+    assert main.app.state.runtime_health is None

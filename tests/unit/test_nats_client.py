@@ -125,3 +125,22 @@ def test_sentry_ignores_sdk_logger_even_when_disabled(monkeypatch):
     module.configure_sentry()
     ignore.assert_called_once_with("nats.aio.client")
     initialize.assert_not_called()
+
+
+async def test_connect_closes_stale_non_connected_client_before_reconnecting():
+    client = NatsJetstreamClient(settings=NatsSettings(_env_file=None))
+    stale = MagicMock(is_connected=False, is_closed=False)
+    stale.drain = AsyncMock(side_effect=OSError("reset"))
+    stale.close = AsyncMock()
+    fresh = MagicMock(is_connected=True, is_closed=False)
+    fresh.connect = AsyncMock()
+    fresh.drain = AsyncMock()
+    fresh.close = AsyncMock()
+    client._connection = stale
+    with patch("clients.nats.client.NATS", return_value=fresh):
+        await client.connect()
+    stale.close.assert_awaited_once()
+    fresh.connect.assert_awaited_once()
+    await client.close()
+    fresh.close.assert_awaited_once()
+    assert not client.is_connected

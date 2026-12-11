@@ -115,3 +115,48 @@ async def test_account_mismatch_does_not_execute_claim():
         is None
     )
     session.execute.assert_not_awaited()
+
+
+async def test_list_queued_tenants_sql_bounded_ready_and_keyset():
+    result = MagicMock()
+    result.scalars.return_value = []
+    session = MagicMock(execute=AsyncMock(return_value=result))
+    repository = ParseTaskRepository(session)
+    cursor = uuid4()
+    await repository.list_queued_tenants(limit=17, after_equestrian_id=cursor, ready_only=True)
+    stmt = sql(session.execute.call_args.args[0])
+    assert "LIMIT 17" in stmt
+    assert "next_attempt_at <= clock_timestamp()" in stmt
+    assert "NOT (EXISTS" in stmt
+    assert f"equestrian_id > '{cursor}'" in stmt
+    assert "ORDER BY metrica_parse_tasks.equestrian_id" in stmt
+    assert "OFFSET" not in stmt and "FOR UPDATE" not in stmt
+
+    account = uuid4()
+    await repository.list_queued_tenants(account, limit=25)
+    fifo_stmt = sql(session.execute.call_args.args[0])
+    assert "LIMIT 25" in fifo_stmt
+    assert str(account) in fifo_stmt
+    assert "ORDER BY min(metrica_parse_runs.created_at), metrica_parse_tasks.equestrian_id" in fifo_stmt
+    assert "OFFSET" not in fifo_stmt and "FOR UPDATE" not in fifo_stmt
+
+    for bad_limit in (0, 1001):
+        with pytest.raises(ValueError):
+            await repository.list_queued_tenants(limit=bad_limit)
+
+
+async def test_list_dispatchable_accounts_sql_bounded():
+    repository, session = repo()
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    session.execute.return_value = result
+    tenant, account = uuid4(), uuid4()
+    lifecycle = BindingLifecycle(4, 2, 2, account, "123")
+    assert await repository.list_dispatchable_accounts(equestrian_id=tenant, lifecycle=lifecycle, limit=15) == []
+    stmt = sql(session.execute.call_args.args[0])
+    assert "LIMIT 15" in stmt
+    assert "ORDER BY metrica_parse_tasks.yandex_account_id" in stmt
+    assert "OFFSET" not in stmt and "FOR UPDATE" not in stmt
+    for bad_limit in (0, 1001):
+        with pytest.raises(ValueError):
+            await repository.list_dispatchable_accounts(equestrian_id=tenant, lifecycle=lifecycle, limit=bad_limit)
